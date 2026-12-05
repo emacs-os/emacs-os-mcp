@@ -57,6 +57,13 @@
 (require 'emacs-os-mcp-http)
 (require 'emacs-os-mcp-events)
 (require 'emacs-os-mcp-tools)
+;; Optional: the Common Lisp tools (SLIME itself is never loaded here).
+(require 'emacs-os-mcp-slime nil t)
+
+(declare-function emacs-os-mcp-slime-register "emacs-os-mcp-slime")
+(declare-function emacs-os-mcp-slime-enable "emacs-os-mcp-slime")
+(declare-function emacs-os-mcp-slime-disable "emacs-os-mcp-slime")
+(defvar emacs-os-mcp-slime-instructions)
 
 (defgroup emacs-os-mcp nil
   "Let an AI agent use Emacs over the Model Context Protocol."
@@ -132,16 +139,19 @@ User media: jellyfin-* commands browse and play movies/shows/music (completing-r
 (defun emacs-os-mcp-start ()
   "Start the MCP server."
   (interactive)
-  (setq emacs-os-mcp-protocol-server-info
-        `((name . "emacs-os-mcp") (title . "Live Emacs") (version . ,emacs-os-mcp-version))
-        emacs-os-mcp-protocol-instructions emacs-os-mcp-instructions
-        emacs-os-mcp-protocol-result-filter #'emacs-os-mcp--append-events)
   (emacs-os-mcp-protocol-clear-tools)
   (emacs-os-mcp-tools-register)
+  (let ((lisp (and (featurep 'emacs-os-mcp-slime) (emacs-os-mcp-slime-register))))
+    (setq emacs-os-mcp-protocol-server-info
+          `((name . "emacs-os-mcp") (title . "Live Emacs") (version . ,emacs-os-mcp-version))
+          emacs-os-mcp-protocol-instructions
+          (concat emacs-os-mcp-instructions (and lisp emacs-os-mcp-slime-instructions))
+          emacs-os-mcp-protocol-result-filter #'emacs-os-mcp--append-events))
   ;; Listen first: if the port is taken, nothing else gets installed.
   (emacs-os-mcp-http-start emacs-os-mcp-port (emacs-os-mcp-token))
   (emacs-os-mcp-events-start)
   (emacs-os-mcp-tools-enable)
+  (when (featurep 'emacs-os-mcp-slime) (emacs-os-mcp-slime-enable))
   (message "emacs-os-mcp listening on %s" (emacs-os-mcp-url)))
 
 (defun emacs-os-mcp-stop ()
@@ -149,6 +159,7 @@ User media: jellyfin-* commands browse and play movies/shows/music (completing-r
   (interactive)
   (emacs-os-mcp-http-stop)
   (emacs-os-mcp-tools-disable)
+  (when (featurep 'emacs-os-mcp-slime) (emacs-os-mcp-slime-disable))
   (emacs-os-mcp-events-stop)
   (message "emacs-os-mcp stopped"))
 

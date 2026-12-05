@@ -882,7 +882,7 @@ MCP Parameters:
 MCP Parameters:
   until - Emacs Lisp expression; done when it returns non-nil
   event_types - done when an event of one of these types arrives:
-      window, frame, error, message, prompt, media
+      window, frame, error, message, prompt, media, lisp
   buffer - done when a buffer whose name matches this regexp is visible
   timeout_seconds - give up after this long (default 20, max 55)"
   (when buffer
@@ -1123,11 +1123,11 @@ MCP Parameters:
                       ("max_chars" (type . "integer"))))
     (emacs-os-mcp-protocol-register-tool
      #'emacs-os-mcp-wait :id "wait" :title "Wait"
-     :description "Block until something happens: an elisp condition becomes true, an event arrives (window, frame, error, message, prompt, media), or a buffer becomes visible. For things that finish later: web pages, playback starting, fetches, processes."
+     :description "Block until something happens: an elisp condition becomes true, an event arrives (window, frame, error, message, prompt, media, lisp), or a buffer becomes visible. For things that finish later: web pages, playback starting, fetches, processes."
      :annotations ro
      :param-schemas '(("event_types" (type . "array")
                        (items . ((type . "string")
-                                 (enum . ["window" "frame" "error" "message" "prompt" "media"]))))
+                                 (enum . ["window" "frame" "error" "message" "prompt" "media" "lisp"]))))
                       ("timeout_seconds" (type . "number"))))
     (emacs-os-mcp-protocol-register-tool
      #'emacs-os-mcp-buffer-list :id "buffer_list" :title "Buffers"
