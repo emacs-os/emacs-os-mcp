@@ -137,6 +137,28 @@ up or an error is in the result.
 Password prompts (`read-passwd`) are never answered for the agent, and
 what you type into them is hidden from it.
 
+### Common Lisp (SLIME)
+
+When SLIME is installed, the agent also gets tools for the Lisp your
+SLIME is connected to. They never call the synchronous `slime-eval`, so
+Emacs does not freeze on a slow form, and they answer with JSON instead
+of buffer text.
+
+| Tool | What it does |
+|---|---|
+| `lisp_eval` | Evaluate forms in a package (default: the REPL's), in a fresh worker thread, so the REPL and its history are left alone. Returns the printed values and the captured output. If Lisp signals, it returns the condition, the restarts and the top frames, and SLDB opens for you as usual. A form slower than `timeout_seconds` keeps running as a job the agent can collect or interrupt later. |
+| `lisp_compile` | `C-c C-k` on a file, `C-c C-c` on the toplevel form at a line, or `asdf:load-system`. Every compiler note comes back with its severity, message, file, line and column, and notes are highlighted in open buffers as usual. |
+| `lisp_debugger` | The SLDB you are looking at: the condition, restarts and backtrace, a frame's locals and source, evaluating in a frame, invoking a restart, or interrupting a running job into the debugger. |
+| `lisp_xref` | Who calls, calls who, who references, binds, sets or macroexpands, who specializes. |
+| `lisp_describe`, `lisp_macroexpand` | Describe, documentation, arglist, apropos and definitions (`M-.`). Macroexpand once, fully, or every subform. |
+| `lisp_status` | Connected or not, which Lisp, the REPL's package, open debuggers and recent jobs. |
+
+SLIME is not loaded by emacs-os-mcp. If it is not running, the tools tell
+the agent to start it with `M-x slime`. Debugger entries and exits, and
+compilations you start yourself, show up as `lisp` events.
+`emacs-os-mcp-slime-tools` turns the tools on (`t`), off (`nil`) or on
+when SLIME is installed (`auto`, the default).
+
 ## How it works
 
 | File | Role |
@@ -145,6 +167,7 @@ what you type into them is hidden from it.
 | `emacs-os-mcp-protocol.el` | JSON-RPC: `initialize` (negotiates 2025-11-25, 2025-06-18 or 2025-03-26), `ping`, `tools/list` and `tools/call`. Tool input schemas come from each handler's `MCP Parameters:` docstring section. JSON goes through Emacs's native `json-parse-string` and `json-serialize`. It is a hard fork of [mcp-server-lib.el](https://github.com/laurynas-biveinis/mcp-server-lib.el) by Laurynas Biveinis (GPLv3). |
 | `emacs-os-mcp-events.el` | The event journal. It watches window and frame changes, `command-error-function`, `set-message-functions`, minibuffer setup and exit, and EMMS. |
 | `emacs-os-mcp-tools.el` | The tools. Commands, answers and keys are queued as input events, and a private event bound in `global-map` runs closures inside the command loop. |
+| `emacs-os-mcp-slime.el` | The optional Common Lisp tools. Each request to Lisp is an asynchronous job sent with `slime-dispatch-event`; a hook on `slime-event-hooks` notices when a job enters the debugger. |
 
 ## License
 

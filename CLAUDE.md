@@ -49,6 +49,7 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
   - JSON goes through the native `json-parse-string` and `json-serialize`, never `json.el`. Build objects as alists with symbol keys (or a hash table for `{}`), arrays as vectors, nil for null and `:json-false` for false. A list is never an array. Invalid Unicode in strings is replaced with U+FFFD, not an error.
 - **emacs-os-mcp-events.el** is the event journal: window and frame changes, `command-error-function`, `set-message-functions`, minibuffer open and close, and EMMS. `emacs-os-mcp--append-events` adds the new events to every tool result.
 - **emacs-os-mcp-tools.el** holds the tools and `emacs-os-mcp-tools-register`.
+- **emacs-os-mcp-slime.el** holds the optional Common Lisp tools (`lisp_*`). It is loaded with `(require 'emacs-os-mcp-slime nil t)` and never loads SLIME: SLIME functions are `declare-function`ed and every tool checks for SLIME and a connection first. Requests to Lisp are jobs sent with `slime-dispatch-event` (never the synchronous `slime-eval`) in a new worker thread; `slime-event-hooks` sees `:debug` / `:debug-return`, and a job whose rex id is in a `:debug` event's continuations is "in the debugger". Lisp tells Emacs a job's thread (for interrupts) and its output before an error through `:ed-rpc-no-wait` calls to `emacs-os-mcp-slime--from-lisp`. Test fixtures are in `test/fixtures/`.
 
 ## Key Design Patterns
 

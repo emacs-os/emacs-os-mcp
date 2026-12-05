@@ -1081,10 +1081,16 @@ MCP Parameters:
                  (emacs-os-mcp-protocol-tool-throw (format "Unknown xref type %s" type)))))
     (emacs-os-mcp-slime--ask
      "xref" (format "%s %s" (or type "who-calls") symbol)
-     `(swank:xref (quote ,key) ,symbol) package timeout_seconds
+     (if (eq key :calls-who)
+         ;; SBCL's swank has no :calls-who, but lists callees.
+         `(cl:let ((r (swank:xref :calls-who ,symbol)))
+            (cl:if (cl:eq r :not-implemented) (swank:xref :callees ,symbol) r))
+       `(swank:xref (quote ,key) ,symbol))
+     package timeout_seconds
      (lambda (value)
        (if (eq value :not-implemented)
-           `((error . ,(format "%s is not implemented by this Lisp." (or type "who-calls"))))
+           `((status . "error")
+             (error . ,(format "%s is not implemented by this Lisp." (or type "who-calls"))))
          `((type . ,(or type "who-calls")) (symbol . ,symbol)
            (count . ,(length value))
            (results . ,(emacs-os-mcp-slime--xrefs-json value))))))))
