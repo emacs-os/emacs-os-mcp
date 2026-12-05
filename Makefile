@@ -4,7 +4,7 @@ EL = emacs-os-mcp-protocol.el emacs-os-mcp-http.el emacs-os-mcp-registry.el \
      emacs-os-mcp-events.el \
      emacs-os-mcp-tools.el emacs-os-mcp-slime.el emacs-os-mcp.el
 
-test: checkparens bytecompile
+test: checkparens bytecompile ert
 
 check: test
 
@@ -19,4 +19,8 @@ bytecompile:
 	  -f batch-byte-compile $(EL) && echo "OK: all files byte-compile cleanly"
 	@rm -f *.elc
 
-.PHONY: test check checkparens bytecompile
+ert:
+	@$(EMACS) --batch -L . -l ert -l test/emacs-os-mcp-test.el \
+	  -f ert-run-tests-batch-and-exit
+
+.PHONY: test check checkparens bytecompile ert
