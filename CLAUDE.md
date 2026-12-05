@@ -31,7 +31,7 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
                                                      the real command loop  ──▶  events.el journal
 ```
 
-- **emacs-os-mcp.el** is the entry point. It holds the `defcustom`s, `emacs-os-mcp-mode` (a global minor mode that starts and stops everything), the token file, `emacs-os-mcp-instructions` (sent to clients; keep it under 4096 chars) and the client setup commands.
+- **emacs-os-mcp.el** is the entry point. It holds the `defcustom`s, `emacs-os-mcp-mode` (a global minor mode that starts and stops everything), the token file, `emacs-os-mcp-instructions` (sent to clients; keep it under 4096 chars together with `emacs-os-mcp-slime-instructions`), `emacs-os-mcp-status`, `emacs-os-mcp-rename-instance` and the client setup commands.
 - **emacs-os-mcp-http.el** is HTTP/1.1 on `make-network-process` (`:coding 'binary`, so lengths are bytes).
   - Anything local can connect, so the filter is hostile-input code. It never signals (`condition-case` around everything, errors become 400), parses strictly (Content-Length digits only, chunk sizes hex only), and caps the head (64 KB), body (16 MB), live connections (32) and time to send a request (10 s).
   - `emacs-os-mcp-http--check` runs Origin, Host, path, token, method and protocol-version checks as soon as the head is parsed, before any body is read.
@@ -39,6 +39,8 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
   - Requests run from a timer (`emacs-os-mcp-http--run-one`), wrapped in `with-local-quit`. Normally one at a time, but `emacs-os-mcp-http--running` is a stack of recursion depths: a request may start while another is blocked in a nested command loop (a sync eval waiting in a prompt), so the prompt can still be answered.
   - Every request gets exactly one reply: the `unwind-protect` in `--run-one` sends an isError result when a tool exits non-locally (`top-level`, a `throw`, a quit). The protocol returns `deferred` for tools that answer later; nil means nothing was sent.
   - `notifications/cancelled` is handled in the filter path and drops the queued request it names. Requests from clients that hung up are skipped.
+  - There can be several listeners (`emacs-os-mcp-http--servers`): every instance listens on its own free port, and the front door also on the front-door port. Client connections are recognized by the `:emacs-os-mcp-client` process property set in `--accept`, never by process name (a second listener gets a uniquified name). All checks and limits apply to every listener; the 32-connection cap is shared.
+  - `emacs-os-mcp-http-post` is the client used for forwarding: async (`:nowait`), callback called exactly once with (STATUS BODY), (nil `refused`), (nil `timeout`) or (nil STRING). It must not half-close after sending: the server takes an EOF for a client that hung up and skips the request.
   - Responses: JSON or 202. GET and DELETE get 405. A request with an `Origin` header gets 403. A bad token gets 401. Never send a 5xx: Claude Code's protocol probe treats a 5xx as a connection failure.
 - **emacs-os-mcp-protocol.el** is a hard fork of mcp-server-lib.el 0.5.0 (GPLv3, credited in the header).
   - Tool schemas come from the handler's `MCP Parameters:` docstring block, plus `:param-schemas`.
@@ -46,9 +48,11 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
   - Tool failures, including arguments that fail the schema, come back as results with `isError: true`. JSON-RPC errors are only for unknown tools and malformed requests.
   - It does not bind `debug-on-error`: a plain `condition-case` already keeps the debugger out, and binding it would swallow an agent's `(setq debug-on-error ...)`.
   - Deferred results go through `emacs-os-mcp-protocol-defer`.
+  - When `emacs-os-mcp-protocol-route-function` is set, every tool's schema gets an optional `emacs` string (added in `--tools-list`, not per tool) and `--tools-call` strips `emacs` from the arguments before anything else. A name other than this instance goes to the route function, which forwards and returns `deferred` (or an isError response); the tool never sees `emacs`. Routing happens before the tool lookup, so a tool only the target has still works and a tool the target lacks returns the target's own error.
   - JSON goes through the native `json-parse-string` and `json-serialize`, never `json.el`. Build objects as alists with symbol keys (or a hash table for `{}`), arrays as vectors, nil for null and `:json-false` for false. A list is never an array. Invalid Unicode in strings is replaced with U+FFFD, not an error.
 - **emacs-os-mcp-events.el** is the event journal: window and frame changes, `command-error-function`, `set-message-functions`, minibuffer open and close, and EMMS. `emacs-os-mcp--append-events` adds the new events to every tool result.
 - **emacs-os-mcp-tools.el** holds the tools and `emacs-os-mcp-tools-register`.
+- **emacs-os-mcp-registry.el** is "one door, many Emacsen": instance names, the registry files, forwarding, failover, `emacs_list` (`emacs-os-mcp-emacs-list`) and the status line. See "Several Emacsen" below.
 - **emacs-os-mcp-slime.el** holds the optional Common Lisp tools (`lisp_*`). It is loaded with `(require 'emacs-os-mcp-slime nil t)` and never loads SLIME: SLIME functions are `declare-function`ed and every tool checks for SLIME and a connection first. Requests to Lisp are jobs sent with `slime-dispatch-event` (never the synchronous `slime-eval`) in a new worker thread; `slime-event-hooks` sees `:debug` / `:debug-return`, and a job whose rex id is in a `:debug` event's continuations is "in the debugger". Lisp tells Emacs a job's thread (for interrupts) and its output before an error through `:ed-rpc-no-wait` calls to `emacs-os-mcp-slime--from-lisp`. Test fixtures are in `test/fixtures/`.
 
 ## Key Design Patterns
@@ -70,10 +74,25 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
 - **Errors:** the user's config has `debug-on-error t`. Bind `debug-on-error nil` inside injected closures and timer bodies that nothing catches, or a `*Backtrace*` recursive edit will catch the error. Code under the protocol's `condition-case` needs no binding.
 - **Window positions can be stale** until the next redisplay (`window-end` of a buffer just switched in). Clamp them to the buffer before using them.
 
+## Several Emacsen (one door, many Emacsen)
+
+Clients have one entry, the front-door URL (`emacs-os-mcp-port`, 8731). Decisions:
+
+- **Every instance has its own free port** (`:service 0`), recorded in its registry file, and the front door listens on the front-door port *in addition*. Forwarding always targets the instance's own port, so an instance's address never changes when it becomes the front door.
+- **Registry:** one JSON file per instance, `NAME.json`, in `$XDG_RUNTIME_DIR/emacs-os-mcp/<door-port>/` (else `emacs-os-mcp-instances/<door-port>/` in `user-emacs-directory`; `emacs-os-mcp-registry-directory` overrides the base). The per-port subdirectory keeps a test cluster on 18731 apart from the real one on 8731. Directories 0700, files 0600. Fields: name, pid, port, door, front, started (float time), emacs_version, directory, project, buffer, frame.
+- **Names are claimed atomically** with a hard link from a temp file (`add-name-to-file` fails if the name exists; `write-region` with `excl` where hard links do not work). Updates go through a temp file and `rename-file`, so readers never see half a file. nil `emacs-os-mcp-instance-name` means "main", then "emacs2", "emacs3"; a taken explicit name gets a number ("mail2"). An entry with our own pid is ours (one instance per Emacs) and is reclaimed.
+- **Stale:** a pid with no process, or a pid whose process started after the entry's `started` (pid reuse, checked with `process-attributes`), or a port that refuses a forwarded call. Whoever notices deletes the file (re-reading it first). Garbage that does not parse is deleted after 10 s. Each instance rewrites its own file on the heartbeat when it is missing or its content changed; if another live Emacs took its name meanwhile it picks a new name and says so.
+- **Heartbeat** (`emacs-os-mcp-failover-seconds`, default 1): follow `emacs-os-mcp-instance-name` (so `emacs --eval '(setq emacs-os-mcp-instance-name "mail")'` renames even when the server started before `--eval` ran), try to bind the front-door port when not the front door (a failed bind costs a syscall and leaves no process object), and refresh the file. The kernel arbitrates races: only one bind succeeds. Role changes are logged with `message`. If the port stays taken and no registered Emacs claims to be the front door, warn once (something else holds it).
+- **Context** (directory, project, buffer, frame) comes from the selected window (or the window the minibuffer was entered from). `project-current` runs only when the directory changed and never on remote directories.
+- **Forwarding** happens in the protocol layer through `emacs-os-mcp-protocol-route-function`, not through `emacs-os-mcp-protocol-defer`: the target's JSON-RPC response bytes are relayed verbatim with `respond` (same id), so the front door's result filter does not run and the agent sees only the target's events. Errors made by the front door itself (unknown instance, gone, timeout, HTTP error) use `emacs-os-mcp-protocol-error-response`, which also skips the filter. The forward timeout is 57 s (`emacs-os-mcp-registry-forward-timeout`): tools cap waits at 55 s and Claude Code waits 60 s.
+- **The target needs nothing special:** the protocol layer is stateless (no session id, no initialize required before tools/call) and `MCP-Protocol-Version` is optional, so the forwarded request carries only the bearer token. All instances share the token file; after `emacs-os-mcp-rotate-token` every Emacs must restart the mode.
+- **Default instance:** a call without `emacs` runs in whichever instance received it, which for clients is the front door. Event headers name the instance (`events in Emacs "mail"`).
+- **Known limits:** while the front door is blocked (a long synchronous eval), forwarding waits too, because timers do not run. Between the front door exiting and the takeover (up to `emacs-os-mcp-failover-seconds`) the port refuses connections. Calls in flight through a front door that exits are lost.
+
 ## Development Notes
 
 - Emacs 30.1+ is required. Screenshots (`x-export-frames`) need a cairo build and a graphical frame.
-- The user loads the package with Elpaca straight from this checkout (`:ensure (:repo "~/repos/emacs-os-mcp")` in `~/.emacs.d/lisp/media.el`), so edits are live after a reload or restart.
+- The user loads the package with Elpaca straight from a checkout (`:ensure (:repo ...)` in `~/.emacs.d/init.el`), so edits are live after a reload or restart.
 - **Never test against the user's running Emacs, and never use `emacsclient`.** Start a disposable `emacs -Q -nw` in tmux with the server on a spare port and a token file in a temp dir:
 
   ```sh
@@ -81,7 +100,8 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
   ;; -*- lexical-binding: t -*-
   (add-to-list 'load-path "~/repos/emacs-os-mcp")
   (require 'emacs-os-mcp)
-  (setq emacs-os-mcp-port 18731 emacs-os-mcp-token-file "/tmp/eomcp-token")
+  (setq emacs-os-mcp-port 18731 emacs-os-mcp-token-file "/tmp/eomcp-token"
+        emacs-os-mcp-registry-directory "/tmp/eomcp-registry")
   (setq debug-on-error t)          ; like the user's config
   (emacs-os-mcp-mode 1)
   EOF
@@ -89,6 +109,8 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
   python3 tools/mcp-test.py 18731 /tmp/eomcp-token call state
   python3 tools/mcp-test.py 18731 /tmp/eomcp-token call run_command '{"command":"find-file","answers":["/tmp/x"]}'
   ```
+
+  For several instances, start more sessions with the same boot file (`emacs -Q -nw -l /tmp/eomcp-boot.el --eval '(setq emacs-os-mcp-instance-name "two")'`) and pass `"emacs":"two"` in the tool arguments. Record each Emacs's pid (`tmux display -p -t SESSION '#{pane_pid}'`) and stop only those pids. Never kill by name or pattern, never `pkill`/`killall`, never a process group or `kill(-1)`.
 
   For a real client: `claude -p --mcp-config <json> --strict-mcp-config --allowedTools "mcp__emacs__state,..." -- "prompt" < /dev/null`, or `opencode run` from a directory with an `opencode.json` that uses the OpenCode 2.x format (`"mcp": {"servers": {...}}`).
 
@@ -98,13 +120,15 @@ Never stage, commit, or push unless explicitly told to do so. Any such instructi
 
 ## Validation
 
-After modifying code, always run `make test` before finishing. It runs `make checkparens` (balanced parens) and `make bytecompile` (byte-compiles every file with no warnings). Do not consider the task complete if any check fails. For behavior changes, also exercise the change in a disposable Emacs as described above.
+After modifying code, always run `make test` before finishing. It runs `make checkparens` (balanced parens), `make bytecompile` (byte-compiles every file with no warnings) and `make ert` (the ERT tests in `test/emacs-os-mcp-test.el`).
+
+ERT tests state contracts and decisions (a taken name is never reused, a stale file is deleted, a forwarded answer comes back unchanged), not getters. They use a temporary registry directory, a temporary token file and a free port, never 8731 or the real registry. The only processes they start are their own `sleep`/`true` children and local network processes; a "live other Emacs" is a `sleep` child, a "dead" one a `true` child that already exited, and nothing else is ever signalled. Do not consider the task complete if any check fails. For behavior changes, also exercise the change in a disposable Emacs as described above.
 
 ## Emacs Lisp Standards
 
 All Elisp follows the GNU Coding Standards and the Emacs Lisp Tips and Conventions (https://www.gnu.org/software/emacs/manual/html_node/elisp/Tips.html).
 
-- **Prefixes:** `emacs-os-mcp-` (public) and `emacs-os-mcp--` (private). Per-file prefixes are `emacs-os-mcp-http-`, `emacs-os-mcp-protocol-` and `emacs-os-mcp-events-`.
+- **Prefixes:** `emacs-os-mcp-` (public) and `emacs-os-mcp--` (private). Per-file prefixes are `emacs-os-mcp-http-`, `emacs-os-mcp-protocol-`, `emacs-os-mcp-registry-` and `emacs-os-mcp-events-`.
 - **Tool handlers:**
   - Named `emacs-os-mcp-<tool>`.
   - Their argument names *are* the JSON parameter names, so use snake_case (`prefix_arg`, `timeout_seconds`).
@@ -126,5 +150,6 @@ To add a tool:
 ## Keeping Docs in Sync
 
 - **README.md tool table:** update it whenever a tool is added, removed, renamed, or changes what it does.
+- **README.md "Several Emacsen":** keep it in step with the registry (names, directory, failover, `emacs_list`, the `emacs` argument).
 - **README.md client snippets:** they must match `emacs-os-mcp-claude-code-setup` and `emacs-os-mcp-opencode-setup` exactly.
 - **`emacs-os-mcp-instructions`:** it is what the agent reads first. Keep tool names in it accurate.

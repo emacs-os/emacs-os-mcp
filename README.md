@@ -24,9 +24,11 @@ Streamable HTTP) then uses Emacs the way you do:
   something happens
 
 There is no emacsclient and no external process. The server listens on
-`127.0.0.1` only and requires a bearer token. If the port is already
-taken when Emacs starts, the server does not start and Emacs warns you:
-a client set up for that port would send its token to whatever holds it.
+`127.0.0.1` only and requires a bearer token.
+
+Run as many Emacsen as you like (one per project, one for mail and
+Org): the agent reaches all of them through the same URL and picks one
+by name. See [Several Emacsen](#several-emacsen).
 
 > **This gives the agent total control of Emacs, and through it of your
 > user account.** There are no allowlists by design. Only connect agents
@@ -112,7 +114,53 @@ Tools show up as `mcp__emacs__state`, `mcp__emacs__run_command`, and so on.
 }
 ```
 
+## Several Emacsen
+
+Every Emacs that turns on `emacs-os-mcp-mode` is an *instance* with a
+name. The first one is `main`, later ones `emacs2`, `emacs3` and so on,
+unless you name them:
+
+```sh
+emacs --eval '(setq emacs-os-mcp-instance-name "mail")'
+```
+
+or set `emacs-os-mcp-instance-name` in that Emacs's config. Setting the
+variable while the server runs renames the Emacs within a second, so
+`--eval` works whenever the server starts. `M-x
+emacs-os-mcp-rename-instance` renames the current Emacs. Names are
+unique among running Emacsen: a name that is taken gets a number
+(`mail2`).
+
+One Emacs holds the front-door port (`emacs-os-mcp-port`, 8731) and is
+the only one clients talk to. Every Emacs also listens on a free port
+of its own and registers itself in a private directory
+(`$XDG_RUNTIME_DIR/emacs-os-mcp/8731/`, one file per Emacs, mode 600).
+When a tool call names another Emacs, the front door forwards it there
+without blocking and passes the answer back unchanged, including that
+Emacs's events. If the front door exits or crashes, another Emacs takes
+the port over within about a second. New Emacsen need no client setup
+and no reconnect.
+
+For the agent:
+
+- `emacs_list` lists the running Emacsen: name, pid, which one is the
+  default (the front door), and what each shows (project, directory,
+  selected buffer, frame).
+- Every tool takes an optional `emacs` argument, the name of the Emacs
+  to act in. Without it the call runs in the front door.
+
+`M-x emacs-os-mcp-status` shows this Emacs's name, whether it is the
+front door, its ports and the other Emacsen. Starting as a second
+Emacs is normal and is not a warning. If the front-door port is held by
+something that is not a registered Emacs, you get a warning: clients
+set up for that port would send their token to it.
+
+All Emacsen share the token file. After `M-x emacs-os-mcp-rotate-token`,
+restart `emacs-os-mcp-mode` in every Emacs.
+
 ## Tools
+
+Every tool also takes the optional `emacs` argument described above.
 
 | Tool | What it does |
 |---|---|
@@ -128,6 +176,7 @@ Tools show up as `mcp__emacs__state`, `mcp__emacs__run_command`, and so on.
 | `buffer_edit`, `buffer_insert` | Exact-text replacement as one undoable change, or a plain insert. |
 | `file_open`, `buffer_save`, `buffer_kill` | `C-x C-f`, `C-x C-s`, `C-x k`. |
 | `describe`, `apropos`, `find_source`, `info` | The help system and the manuals. |
+| `emacs_list` | The running Emacsen, which one is the default, and what each shows. |
 
 Actions that go through the command loop run one at a time and wait
 until Emacs settles, meaning it is idle with no queued input, and then
@@ -164,7 +213,8 @@ when SLIME is installed (`auto`, the default).
 | File | Role |
 |---|---|
 | `emacs-os-mcp-http.el` | HTTP/1.1 on `make-network-process`. Origin, Host, path, method and token are checked as soon as the headers arrive, before any body is read. A missing or wrong token gets 401, an `Origin` header 403, GET and DELETE 405. Parsing is strict and bounded (header, body and connection limits, idle connections dropped), and the process filter never signals. Requests run one at a time from a timer, outside the process filter, so `C-g` works; every request gets exactly one reply. |
-| `emacs-os-mcp-protocol.el` | JSON-RPC: `initialize` (negotiates 2025-11-25, 2025-06-18 or 2025-03-26), `ping`, `tools/list` and `tools/call`. Tool input schemas come from each handler's `MCP Parameters:` docstring section. JSON goes through Emacs's native `json-parse-string` and `json-serialize`. It is a hard fork of [mcp-server-lib.el](https://github.com/laurynas-biveinis/mcp-server-lib.el) by Laurynas Biveinis (GPLv3). |
+| `emacs-os-mcp-registry.el` | Several Emacsen behind one front door: instance names, the registry files, forwarding calls to the Emacs named by `emacs`, and taking over the front-door port when it frees. |
+| `emacs-os-mcp-protocol.el` | JSON-RPC: `initialize` (negotiates 2025-11-25, 2025-06-18 or 2025-03-26), `ping`, `tools/list` and `tools/call`. It adds the `emacs` argument to every tool and hands calls for another Emacs to the registry. Tool input schemas come from each handler's `MCP Parameters:` docstring section. JSON goes through Emacs's native `json-parse-string` and `json-serialize`. It is a hard fork of [mcp-server-lib.el](https://github.com/laurynas-biveinis/mcp-server-lib.el) by Laurynas Biveinis (GPLv3). |
 | `emacs-os-mcp-events.el` | The event journal. It watches window and frame changes, `command-error-function`, `set-message-functions`, minibuffer setup and exit, and EMMS. |
 | `emacs-os-mcp-tools.el` | The tools. Commands, answers and keys are queued as input events, and a private event bound in `global-map` runs closures inside the command loop. |
 | `emacs-os-mcp-slime.el` | The optional Common Lisp tools. Each request to Lisp is an asynchronous job sent with `slime-dispatch-event`; a hook on `slime-event-hooks` notices when a job enters the debugger. |
