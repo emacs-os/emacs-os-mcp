@@ -400,6 +400,21 @@ into its report.  EXTRA is an alist added to every report."
   "Return TEXT (a string, or nil) cut to MAX characters (default 2000)."
   (and text (emacs-os-mcp--clip (substring-no-properties text) (or max 2000))))
 
+(defun emacs-os-mcp-slime--user-frames (frames)
+  "Return FRAMES without swank's own frames below the evaluated code."
+  (let ((cut (seq-position
+              frames nil
+              (lambda (f _)
+                (string-match-p
+                 "\\`(SWANK::\\(CALL-WITH-BUFFER-SYNTAX\\|EVAL-FOR-EMACS\\|PROCESS-REQUESTS\\) "
+                 (or (nth 1 f) ""))))))
+    (if (not cut)
+        frames
+      ;; Also drop the anonymous wrapper lambda just above it.
+      (when (and (> cut 0) (equal (nth 1 (nth (1- cut) frames)) "((LAMBDA ()))"))
+        (cl-decf cut))
+      (seq-take frames cut))))
+
 (defun emacs-os-mcp-slime--debugger-json (info &optional nframes)
   "Describe debugger INFO (THREAD LEVEL CONDITION RESTARTS FRAMES).
 Show at most NFRAMES frames (default 12)."
@@ -415,7 +430,8 @@ Show at most NFRAMES frames (default 12)."
                                        (name . ,(string-remove-prefix "*" name))
                                        (description . ,(emacs-os-mcp-slime--clip description 300))))))
       (frames . ,(vconcat
-                  (cl-loop for frame in (seq-take frames (or nframes 12))
+                  (cl-loop for frame in (seq-take (emacs-os-mcp-slime--user-frames frames)
+                                                  (or nframes 12))
                            collect `((index . ,(car frame))
                                      (call . ,(emacs-os-mcp-slime--clip (nth 1 frame) 400))))))
       ,@(when-let* ((buffer (ignore-errors (sldb-find-buffer thread))))
@@ -423,9 +439,10 @@ Show at most NFRAMES frames (default 12)."
 
 (defun emacs-os-mcp-slime--report (job)
   "Return the tool result reporting JOB."
-  (list :content (list (emacs-os-mcp-protocol-text
-                        (emacs-os-mcp-slime--json (emacs-os-mcp-slime--report-alist job))))
-        :is-error (and (eq (emacs-os-mcp-slime--job-status job) 'aborted) t)))
+  (let ((report (emacs-os-mcp-slime--report-alist job)))
+    (list :content (list (emacs-os-mcp-protocol-text (emacs-os-mcp-slime--json report)))
+          :is-error (or (eq (emacs-os-mcp-slime--job-status job) 'aborted)
+                        (equal (alist-get 'status report) "error")))))
 
 (defun emacs-os-mcp-slime--report-alist (job)
   "Return the report of JOB as an alist for JSON."
@@ -445,8 +462,9 @@ Show at most NFRAMES frames (default 12)."
                                                           (emacs-os-mcp-slime--job-result j))))))
                             job))
             ('aborted
-             `((condition . ,(emacs-os-mcp-slime--clip
-                              (format "%s" (emacs-os-mcp-slime--job-result job))))
+             `(,@(let ((c (emacs-os-mcp-slime--job-result job)))
+                   (unless (member c '(nil "NIL"))
+                     `((condition . ,(emacs-os-mcp-slime--clip (format "%s" c))))))
                (note . "The request was aborted (a restart such as ABORT unwound it); no value.")))
             ('debugger
              `((debugger . ,(emacs-os-mcp-slime--debugger-json
@@ -456,14 +474,18 @@ Show at most NFRAMES frames (default 12)."
                      `((output . ,(emacs-os-mcp-slime--clip out 8000)))))
                (next . "Lisp signaled and its debugger (SLDB) is open in the user's Emacs, waiting. Pick a restart with lisp_debugger action restart (restart=index), or inspect first with lisp_debugger action frame / eval. Do not leave it open.")))
             (_
-             (setf (emacs-os-mcp-slime--job-reported job) t)
              `((thread . ,(emacs-os-mcp-slime--job-thread job))
                (next . ,(format "Still running in Lisp; Emacs is not blocked. Collect it with %s job=%d (waits again), or break in with lisp_debugger action interrupt job=%d."
                                 (if (equal (emacs-os-mcp-slime--job-kind job) "compile")
                                     "lisp_compile" "lisp_eval")
                                 id id))))))
          (extra (emacs-os-mcp-slime--job-extra job)))
-    (append head body extra)))
+    ;; Until its final result was shown, its end is worth an event.
+    (setf (emacs-os-mcp-slime--job-reported job) (not (memq status '(done aborted))))
+    ;; A done job whose answer is a failure (unreadable code, unknown
+    ;; package) says so with its own status.
+    (append (if (assq 'status body) (assq-delete-all 'status head) head)
+            body extra)))
 
 ;;; Source locations
 
@@ -738,6 +760,8 @@ Answer RESPOND within TIMEOUT."
                                 (list (cons name (cons file (buffer-substring-no-properties
                                                              (point-min) (point-max)))))))
                        (package (save-excursion (goto-char start) (slime-search-buffer-package)))
+                       (lines (format "%d-%d" (line-number-at-pos start t)
+                                      (line-number-at-pos end t)))
                        (position (save-excursion
                                    (goto-char start)
                                    `((:position ,start)
@@ -745,8 +769,7 @@ Answer RESPOND within TIMEOUT."
             (when visiting (ignore-errors (slime-flash-region start end)))
             (emacs-os-mcp-slime--await
              (emacs-os-mcp-slime--start
-              "compile" (format "compile form at %s:%d" (abbreviate-file-name file)
-                                (line-number-at-pos start t))
+              "compile" (format "compile form at %s:%s" (abbreviate-file-name file) lines)
               `(swank:compile-string-for-emacs
                 ,string ,name (quote ,position) ,(slime-to-lisp-filename file) nil)
               :conn conn :package package
@@ -757,8 +780,7 @@ Answer RESPOND within TIMEOUT."
                         job 'done
                         (append
                          `((form . ,(emacs-os-mcp-slime--clip string 200))
-                           (lines . ,(format "%d-%d" (line-number-at-pos start t)
-                                             (line-number-at-pos end t))))
+                           (lines . ,lines))
                          (emacs-os-mcp-slime--compilation result texts "yes (compiled into the image)")))))
              timeout respond)))
       (unless visiting (kill-buffer buffer)))))
@@ -876,6 +898,8 @@ that waited in it finished, or after TIMEOUT."
       (emacs-os-mcp-protocol-tool-throw
        (format "No restart %d; this debugger has %d (0-%d)."
                index (length restarts) (1- (length restarts)))))
+    ;; This call reports the waiting jobs' outcome: no extra event.
+    (dolist (j waiting) (setf (emacs-os-mcp-slime--job-reported j) nil))
     (let* ((seq emacs-os-mcp-slime--debug-seq)
            (job (emacs-os-mcp-slime--start
                  "restart" (format "restart %d %s" index (car restart))
@@ -907,8 +931,12 @@ that waited in it finished, or after TIMEOUT."
                         `((invoked . ((index . ,index)
                                       (name . ,(string-remove-prefix "*" (car restart)))
                                       (thread . ,thread) (level . ,level)))
-                          (restart_job . ((job . ,(emacs-os-mcp-slime--job-id job))
-                                          (status . ,(symbol-name (emacs-os-mcp-slime--job-status job)))))
+                          (restart_job
+                           . ((job . ,(emacs-os-mcp-slime--job-id job))
+                              (status . ,(pcase (emacs-os-mcp-slime--job-status job)
+                                           ('aborted "unwound (normal: the restart transferred control)")
+                                           ('done "returned (the debugger stays open)")
+                                           (s (symbol-name s))))))
                           (debugger_now
                            . ,(if b
                                   `((thread . ,thread)
@@ -1014,7 +1042,8 @@ MCP Parameters:
             `(swank:pprint-eval-string-in-frame
               ,(substring-no-properties code) ,frame (swank:frame-package-name ,frame))
             timeout respond
-            (lambda (value) `((frame . ,frame) (value . ,(emacs-os-mcp-slime--clip value 20000))))))
+            (lambda (value) `((frame . ,frame)
+                              (value . ,(emacs-os-mcp-slime--clip (string-trim value) 20000))))))
           (_ (emacs-os-mcp-protocol-tool-throw (format "Unknown action %s" action))))
         respond))))
 
