@@ -97,6 +97,16 @@
 
 ;;; Sources
 
+(defvar read-passwd-map)
+
+(defun emacs-os-mcp-events-secret-minibuffer-p (&optional buffer)
+  "Return t if BUFFER (default: current) is a password prompt."
+  (with-current-buffer (or buffer (current-buffer))
+    (and (minibufferp)
+         (or (bound-and-true-p read-passwd-mode)
+             (and (boundp 'read-passwd-map) (eq (current-local-map) read-passwd-map)))
+         t)))
+
 (defun emacs-os-mcp-events--window-change (frame)
   "Record buffers shown or hidden in FRAME since the last check."
   (when (frame-live-p frame)
@@ -143,7 +153,10 @@
 (defun emacs-os-mcp-events--minibuffer-close ()
   "Record that a minibuffer prompt closed."
   (emacs-os-mcp-events-record
-   'prompt (format "closed %S with %S" (minibuffer-prompt) (minibuffer-contents-no-properties))))
+   'prompt (if (emacs-os-mcp-events-secret-minibuffer-p)
+               (format "closed %S (password input hidden)" (minibuffer-prompt))
+             (format "closed %S with %S" (minibuffer-prompt)
+                     (minibuffer-contents-no-properties)))))
 
 (defun emacs-os-mcp-events--emms-started ()
   "Record that EMMS started a track."
@@ -165,10 +178,6 @@
                   (emms-player-finished-hook . emacs-os-mcp-events--emms-stopped)))
     (if add (add-hook (car pair) (cdr pair)) (remove-hook (car pair) (cdr pair)))))
 
-(defun emacs-os-mcp-events--emms-loaded ()
-  "Hook EMMS once it loads."
-  (emacs-os-mcp-events--emms-hooks t))
-
 (defun emacs-os-mcp-events-start ()
   "Start recording events."
   (dolist (frame (frame-list))
@@ -183,9 +192,8 @@
   (add-function :before command-error-function #'emacs-os-mcp-events--command-error)
   (unless (memq #'emacs-os-mcp-events--message set-message-functions)
     (setq set-message-functions (cons #'emacs-os-mcp-events--message set-message-functions)))
-  (if (featurep 'emms)
-      (emacs-os-mcp-events--emms-hooks t)
-    (with-eval-after-load 'emms (emacs-os-mcp-events--emms-loaded)))
+  ;; Hook variables may be set before EMMS loads; its defcustoms keep them.
+  (emacs-os-mcp-events--emms-hooks t)
   (setq emacs-os-mcp-events--delivered emacs-os-mcp-events--seq))
 
 (defun emacs-os-mcp-events-stop ()

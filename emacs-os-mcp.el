@@ -84,7 +84,7 @@ Look: call `state` first and whenever unsure (windows, cursor, open prompt with 
 Act like a person: `run_command` = M-x with `answers` for its prompts; `send_keys` for keys in any mode (q, n, RET, C-c C-c, y/n questions, transient menus); `type_text` to type; `minibuffer` to answer/select/cancel an open prompt; `file_open`, `buffer_edit`, `buffer_save`, `buffer_kill` for files. Every tool result ends with events since your last call (windows shown/hidden, errors, messages, prompts, media). Read them: they are what popped up.
 Learn on the fly: `apropos` finds commands (e.g. ^jellyfin-, ^emms-, ^gnus-, ^embr-, ^eww); `describe` is C-h f / C-h v / C-h k / C-h m; `info` reads manuals; `find_source` shows code. Look things up instead of guessing.
 `eval` runs any Lisp (total control) but must not block or prompt; use run_command/send_keys for anything interactive, and `wait` for things that finish later (page loads, playback, fetches).
-If a prompt is open, answer or cancel it before other commands. A *Backtrace* means a recursive edit: press q or use minibuffer top-level. Prefer the modes' own commands over raw edits in special buffers (gnus, emms, eww, dired, magit).
+Actions run one at a time. If a prompt is open, answer or cancel it before other commands; if a command is reading keys itself (a y/n or choice question, a transient menu), answer with send_keys. send_keys \"C-g\" interrupts a busy command. Password prompts are the user's: never try to answer them. A *Backtrace* means a recursive edit: press q or use minibuffer top-level. Prefer the modes' own commands over raw edits in special buffers (gnus, emms, eww, dired, magit).
 User media: jellyfin-* commands browse and play movies/shows/music (completing-read prompts; galleries are image buffers, use screenshot); EMMS plays audio (emms-pause, emms-next, emms-stop); browse-url opens the embr browser."
   "The `instructions' sent to MCP clients.")
 
@@ -138,14 +138,17 @@ User media: jellyfin-* commands browse and play movies/shows/music (completing-r
         emacs-os-mcp-protocol-result-filter #'emacs-os-mcp--append-events)
   (emacs-os-mcp-protocol-clear-tools)
   (emacs-os-mcp-tools-register)
-  (emacs-os-mcp-events-start)
+  ;; Listen first: if the port is taken, nothing else gets installed.
   (emacs-os-mcp-http-start emacs-os-mcp-port (emacs-os-mcp-token))
+  (emacs-os-mcp-events-start)
+  (emacs-os-mcp-tools-enable)
   (message "emacs-os-mcp listening on %s" (emacs-os-mcp-url)))
 
 (defun emacs-os-mcp-stop ()
   "Stop the MCP server."
   (interactive)
   (emacs-os-mcp-http-stop)
+  (emacs-os-mcp-tools-disable)
   (emacs-os-mcp-events-stop)
   (message "emacs-os-mcp stopped"))
 
@@ -157,8 +160,13 @@ User media: jellyfin-* commands browse and play movies/shows/music (completing-r
   (if emacs-os-mcp-mode
       (condition-case err
           (emacs-os-mcp-start)
-        (error (setq emacs-os-mcp-mode nil)
-               (message "emacs-os-mcp failed to start: %s" (error-message-string err))))
+        (error (ignore-errors (emacs-os-mcp-stop))
+               (setq emacs-os-mcp-mode nil)
+               (display-warning
+                'emacs-os-mcp
+                (format "Not started: %s.  If port %d is in use by something else, clients configured for it may send their token there; set `emacs-os-mcp-port' or free the port."
+                        (error-message-string err) emacs-os-mcp-port)
+                :error)))
     (emacs-os-mcp-stop)))
 
 (defun emacs-os-mcp--append-events (result)
@@ -188,7 +196,7 @@ User media: jellyfin-* commands browse and play movies/shows/music (completing-r
   (interactive)
   (let ((cmd (format "claude mcp add --scope user --transport http %s %s --header \"Authorization: Bearer $(cat %s)\""
                      emacs-os-mcp-server-name (emacs-os-mcp-url)
-                     (shell-quote-argument (abbreviate-file-name emacs-os-mcp-token-file)))))
+                     (shell-quote-argument (expand-file-name emacs-os-mcp-token-file)))))
     (emacs-os-mcp-token)
     (kill-new cmd)
     (message "Copied: %s" cmd)

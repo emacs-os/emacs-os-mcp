@@ -41,7 +41,8 @@
 ;;   JSON-RPC internal error, so the model can read it and adapt;
 ;; - protocol version negotiation (2025-11-25, 2025-06-18, 2025-03-26),
 ;;   `ping', tool annotations and `_meta', deterministic tool order;
-;; - JSON `false' arguments arrive as nil, arrays as lists;
+;; - JSON `false' arguments arrive as nil, arrays as lists; bad
+;;   arguments are a result with isError, not a JSON-RPC error;
 ;; - no metrics, no resources, no emacsclient stdio script, one server.
 ;;
 ;; Writing a tool:
@@ -429,9 +430,12 @@ Registering an existing ID replaces it."
                          (error-message-string err) err))))
         :is-error t))
 
-(defun emacs-os-mcp-protocol--result-json (id result)
-  "Return the JSON-RPC response for request ID carrying tool RESULT plist."
-  (let ((result (if emacs-os-mcp-protocol-result-filter
+(defun emacs-os-mcp-protocol--result-json (id result &optional alive-p)
+  "Return the JSON-RPC response for request ID carrying tool RESULT plist.
+ALIVE-P, when given and returning nil, skips the result filter, so
+nothing (such as the event journal) is consumed for a dead client."
+  (let ((result (if (and emacs-os-mcp-protocol-result-filter
+                         (or (null alive-p) (funcall alive-p)))
                     (condition-case err
                         (funcall emacs-os-mcp-protocol-result-filter result)
                       (error
@@ -470,10 +474,11 @@ Registering an existing ID replaces it."
               values)))
     (nreverse values)))
 
-(defun emacs-os-mcp-protocol--tools-call (id params respond)
+(defun emacs-os-mcp-protocol--tools-call (id params respond alive-p)
   "Run the tool named in PARAMS for request ID.
-Return the JSON response, or nil after arranging for RESPOND to be
-called with it later (deferred tools)."
+Return the JSON response, or `deferred' after arranging for RESPOND to
+be called with it later.  ALIVE-P tells whether the client is still
+connected."
   (let* ((name (alist-get 'name params))
          (tool (and (stringp name) (gethash name emacs-os-mcp-protocol--tools))))
     (if (not tool)
@@ -490,13 +495,13 @@ called with it later (deferred tools)."
                            (emacs-os-mcp-protocol--result-json
                             id (condition-case err
                                    (emacs-os-mcp-protocol--normalize-result result)
-                                 (error (emacs-os-mcp-protocol--error-result err))))))))
+                                 (error (emacs-os-mcp-protocol--error-result err)))
+                            alive-p)))))
              (outcome
               (condition-case err
                   (let* ((args (emacs-os-mcp-protocol--arguments
                                 handler (alist-get 'arguments params)))
                          (emacs-os-mcp-protocol--deferring deferred)
-                         (debug-on-error nil)
                          (value (apply handler args)))
                     (if (eq value deferred)
                         'deferred
@@ -507,20 +512,26 @@ called with it later (deferred tools)."
                             :is-error t))
                 (error (emacs-os-mcp-protocol--error-result err)))))
         (pcase outcome
-          ('deferred nil)
+          ('deferred 'deferred)
+          ;; Bad arguments are a tool result the model can read and fix.
           (`(invalid . ,err)
-           (emacs-os-mcp-protocol--error
-            id emacs-os-mcp-protocol-error-invalid-params (cadr err)))
+           (setq answered t)
+           (emacs-os-mcp-protocol--result-json
+            id (list :content (list (emacs-os-mcp-protocol-text
+                                     (concat (cadr err) ". Check the tool's input schema.")))
+                     :is-error t)
+            alive-p))
           (_ (setq answered t)
-             (emacs-os-mcp-protocol--result-json id outcome)))))))
+             (emacs-os-mcp-protocol--result-json id outcome alive-p)))))))
 
 ;;; Entry point
 
-(defun emacs-os-mcp-protocol-process (json-bytes respond)
+(defun emacs-os-mcp-protocol-process (json-bytes respond &optional alive-p)
   "Process one JSON-RPC message JSON-BYTES (UTF-8 bytes or a string).
 Return the JSON response as UTF-8 bytes, `notification' when the
-message needs no answer, or nil when the answer will come later
-through RESPOND, a function of one argument (the response bytes)."
+message needs no answer, or `deferred' when the answer will come later
+through RESPOND, a function of one argument (the response bytes).
+ALIVE-P, if given, returns nil once the client has gone away."
   (emacs-os-mcp-protocol--log "->" (if (multibyte-string-p json-bytes)
                                        json-bytes
                                      (decode-coding-string json-bytes 'utf-8 t)))
@@ -542,7 +553,7 @@ through RESPOND, a function of one argument (the response bytes)."
     (unless reply
       (setq reply
             (condition-case err
-                (emacs-os-mcp-protocol--dispatch request respond)
+                (emacs-os-mcp-protocol--dispatch request respond alive-p)
               (error (emacs-os-mcp-protocol--error
                       (and (listp request) (alist-get 'id request))
                       emacs-os-mcp-protocol-error-internal
@@ -550,8 +561,9 @@ through RESPOND, a function of one argument (the response bytes)."
     (when (stringp reply) (emacs-os-mcp-protocol--log "<-" reply))
     reply))
 
-(defun emacs-os-mcp-protocol--dispatch (request respond)
-  "Validate and dispatch parsed JSON-RPC REQUEST; see `-process' for RESPOND."
+(defun emacs-os-mcp-protocol--dispatch (request respond alive-p)
+  "Validate and dispatch parsed JSON-RPC REQUEST.
+See `emacs-os-mcp-protocol-process' for RESPOND and ALIVE-P."
   (if (not (and (listp request) (consp (car-safe request))))
       (emacs-os-mcp-protocol--error
        nil emacs-os-mcp-protocol-error-invalid-request
@@ -575,7 +587,7 @@ through RESPOND, a function of one argument (the response bytes)."
        ((equal method "tools/list")
         (emacs-os-mcp-protocol--tools-list id))
        ((equal method "tools/call")
-        (emacs-os-mcp-protocol--tools-call id params respond))
+        (emacs-os-mcp-protocol--tools-call id params respond alive-p))
        (t
         (emacs-os-mcp-protocol--error
          id emacs-os-mcp-protocol-error-method-not-found

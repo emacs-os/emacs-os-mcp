@@ -55,6 +55,7 @@
 (defvar vertico--candidates)
 (defvar vertico--index)
 (defvar vertico--total)
+(defvar vertico--base)
 (defvar jellyfin--mpv-process)
 (defvar jellyfin--mpv-position)
 (defvar jellyfin--mpv-paused)
@@ -99,9 +100,11 @@
 (defun emacs-os-mcp--window-line (window index text)
   "Describe WINDOW numbered INDEX; include visible text when TEXT."
   (with-current-buffer (window-buffer window)
+    ;; Window positions can be stale until the next redisplay (a buffer
+    ;; just switched in), so keep them inside the buffer.
     (let* ((point (window-point window))
-           (start (window-start window))
-           (end (window-end window t))
+           (start (max (point-min) (min (window-start window) (point-max))))
+           (end (max start (min (or (window-end window t) (point-max)) (point-max))))
            (line (line-number-at-pos point t))
            (col (save-excursion (goto-char point) (current-column))))
       (concat
@@ -109,7 +112,7 @@
                index
                (if (eq window (selected-window)) " (selected)" "")
                (buffer-name)
-               (format-mode-line mode-name)
+               (format-mode-line mode-name nil window (window-buffer window))
                (if buffer-read-only ", read-only" "")
                (if (and buffer-file-name (buffer-modified-p)) ", modified" "")
                line col
@@ -129,30 +132,27 @@
   "Describe the active minibuffer and up to LIMIT completion candidates."
   (when-let* ((window (active-minibuffer-window)))
     (with-current-buffer (window-buffer window)
-      (let* ((contents (minibuffer-contents-no-properties))
-             (limit (or limit 30))
-             (cands
-              (cond
-               ((bound-and-true-p vertico--candidates)
-                (list (seq-take vertico--candidates limit) vertico--total vertico--index))
-               (minibuffer-completion-table
-                (let* ((all (completion-all-completions
-                             contents minibuffer-completion-table
-                             minibuffer-completion-predicate (length contents)))
-                       (last (last all)))
-                  (when last (setcdr last nil))
-                  (list (seq-take all limit) (length all) nil))))))
-        (concat
-         (format "Minibuffer prompt (depth %d): %S\n  input: %S"
-                 (minibuffer-depth) (minibuffer-prompt) contents)
-         (when cands
-           (format "\n  candidates (%d total%s):\n%s"
-                   (nth 1 cands)
-                   (if (and (nth 2 cands) (>= (nth 2 cands) 0))
-                       (format ", #%d highlighted" (nth 2 cands)) "")
-                   (mapconcat (lambda (c) (concat "    - " (substring-no-properties
-                                                           (format "%s" c))))
-                              (car cands) "\n"))))))))
+      (if (emacs-os-mcp-events-secret-minibuffer-p)
+          (format "Password prompt (depth %d): %S\n  input: <hidden, %d chars>; it is the user's to answer"
+                  (minibuffer-depth) (substring-no-properties (minibuffer-prompt))
+                  (length (minibuffer-contents)))
+        (let ((cands (ignore-errors (emacs-os-mcp--candidates)))
+              (limit (or limit 30)))
+          (concat
+           (format "Minibuffer prompt (depth %d): %S\n  input: %S%s"
+                   (minibuffer-depth) (substring-no-properties (minibuffer-prompt))
+                   (minibuffer-contents-no-properties)
+                   (if (emacs-os-mcp--key-prompt-p) "  (reads single keys)" ""))
+           (when (car cands)
+             (format "\n  candidates (%d total%s):\n%s"
+                     (nth 2 cands)
+                     (if (and (nth 3 cands) (>= (nth 3 cands) 0))
+                         (format ", #%d highlighted" (nth 3 cands)) "")
+                     (let ((i -1))
+                       (mapconcat (lambda (c)
+                                    (format "    %d. %s" (cl-incf i)
+                                            (substring-no-properties (format "%s" c))))
+                                  (seq-take (car cands) limit) "\n"))))))))))
 
 (defun emacs-os-mcp--media-state ()
   "Describe what is playing, if anything."
@@ -248,81 +248,233 @@ MCP Parameters:
 
 ;;; Driving the command loop
 
-(defvar emacs-os-mcp--drive-queue nil
-  "Closures waiting to run inside the command loop, oldest first.")
+;; Every acting tool is a "driving call".  Calls run one at a time: a call
+;; injects its input, waits until Emacs settles, reports, and only then
+;; does the next call start.  Closures run through the private event
+;; `emacs-os-mcp-dispatch' (a plain symbol: a list event would be taken
+;; for a mouse click).  Emacs drops pending input when a command signals,
+;; so a finished call clears every closure and dispatch event it left,
+;; and reports closures that never ran; the next call starts clean.
+
+(cl-defstruct (emacs-os-mcp--call (:constructor emacs-os-mcp--call-create)
+                                  (:copier nil))
+  respond what start settle deadline check now
+  (answers (list nil)) ids failure timer)
+
+(defvar emacs-os-mcp--closures nil
+  "Injected closures not run yet, as (ID . FUNCTION), oldest first.")
+
+(defvar emacs-os-mcp--next-id 0 "Last closure id handed out.")
+
+(defvar emacs-os-mcp--drive-queue nil "Driving calls waiting their turn.")
+
+(defvar emacs-os-mcp--driving nil "The driving call in progress, or nil.")
 
 (defvar emacs-os-mcp--answers nil
-  "Answers to feed to the next minibuffer prompts, in order.")
+  "Inside a run_command's command: the cell (ANSWERS) its prompts consume.")
+
+(defvar transient--prefix)
 
 (defun emacs-os-mcp--dispatch ()
-  "Run the next closure queued by emacs-os-mcp, as a command."
+  "Run the emacs-os-mcp closure named by the current input event."
   (interactive)
-  (let ((fn (pop emacs-os-mcp--drive-queue)))
-    (setq this-command last-command)
-    (when fn (funcall fn))))
-
-(define-key global-map [emacs-os-mcp-dispatch] #'emacs-os-mcp--dispatch)
+  (setq this-command last-command)
+  (when-let* ((entry (pop emacs-os-mcp--closures)))
+    (funcall (cdr entry))))
 
 (defun emacs-os-mcp--inject (fn)
   "Run FN inside the command loop, as if it were a key the user pressed."
-  (setq emacs-os-mcp--drive-queue (append emacs-os-mcp--drive-queue (list fn)))
-  (setq unread-command-events
-        (append unread-command-events (list 'emacs-os-mcp-dispatch))))
+  (let ((id (cl-incf emacs-os-mcp--next-id)))
+    (setq emacs-os-mcp--closures
+          (append emacs-os-mcp--closures (list (cons id fn))))
+    (when emacs-os-mcp--driving
+      (push id (emacs-os-mcp--call-ids emacs-os-mcp--driving)))
+    (setq unread-command-events
+          (append unread-command-events (list 'emacs-os-mcp-dispatch)))
+    id))
 
-(defun emacs-os-mcp--answer-prompt ()
-  "Answer a newly opened minibuffer prompt from `emacs-os-mcp--answers'."
-  (when emacs-os-mcp--answers
-    (let ((answer (pop emacs-os-mcp--answers))
-          (mini (current-buffer)))
-      (emacs-os-mcp-events-record 'prompt (format "answering with %S" answer))
-      (emacs-os-mcp--inject
-       (lambda ()
-         (when (and (buffer-live-p mini) (minibufferp mini)
-                    (eq (window-buffer (active-minibuffer-window)) mini))
-           (with-selected-window (active-minibuffer-window)
-             (delete-minibuffer-contents)
-             (insert answer)
-             (exit-minibuffer))))))))
+(defun emacs-os-mcp--note-failure (text)
+  "Record TEXT as the failure of the driving call in progress."
+  (emacs-os-mcp-events-record 'error text)
+  (when emacs-os-mcp--driving
+    (setf (emacs-os-mcp--call-failure emacs-os-mcp--driving) text)))
 
-(add-hook 'minibuffer-setup-hook #'emacs-os-mcp--answer-prompt)
+(defun emacs-os-mcp--modal-reader ()
+  "Return why injected input would be misread right now, or nil."
+  (cond
+   ((bound-and-true-p transient--prefix)
+    (format "A transient menu (%s) is open and would take the input as a key. Press its keys with send_keys, or close it with send_keys \"C-g\"."
+            transient--prefix))
+   ((> (length (this-command-keys-vector)) 0)
+    (format "A key sequence is half typed (%s). Finish it with send_keys, or cancel it with send_keys \"C-g\"."
+            (key-description (this-command-keys-vector))))
+   (this-command
+    (format "The command %s is running and reading keys itself (a key or choice question). Answer it with send_keys, or interrupt it with send_keys \"C-g\"."
+            this-command))))
+
+(defun emacs-os-mcp--drive (respond what start &rest props)
+  "Run a driving call: START injects input, RESPOND gets the report.
+WHAT says what was done.  PROPS: :settle seconds idle that counts as
+settled (default 0.4), :timeout (default 30, max 55), :answers for the
+prompts the call opens, :check to refuse while a modal key reader is
+active, :now to run at once instead of waiting for earlier calls."
+  (let ((call (emacs-os-mcp--call-create
+               :respond respond :what what :start start
+               :settle (or (plist-get props :settle) 0.4)
+               :deadline (+ (float-time) (min (or (plist-get props :timeout) 30) 55))
+               :answers (list (mapcar (lambda (a) (format "%s" a))
+                                      (plist-get props :answers)))
+               :check (plist-get props :check)
+               :now (plist-get props :now))))
+    (if (emacs-os-mcp--call-now call)
+        (emacs-os-mcp--drive-run call)
+      (setq emacs-os-mcp--drive-queue (append emacs-os-mcp--drive-queue (list call)))
+      (emacs-os-mcp--drive-next))
+    respond))
+
+(defun emacs-os-mcp--drive-next ()
+  "Start the next queued driving call, if none is in progress."
+  (when (and (not emacs-os-mcp--driving) emacs-os-mcp--drive-queue)
+    (let ((call (pop emacs-os-mcp--drive-queue)))
+      (setq emacs-os-mcp--driving call)
+      (emacs-os-mcp--drive-run call))))
+
+(defun emacs-os-mcp--drive-run (call)
+  "Start CALL's input and poll until Emacs settles."
+  (let ((refusal (cond ((> (float-time) (emacs-os-mcp--call-deadline call))
+                        "Timed out waiting for earlier actions to finish; nothing was done.")
+                       ((emacs-os-mcp--call-check call) (emacs-os-mcp--modal-reader)))))
+    (if refusal
+        (emacs-os-mcp--drive-finish call refusal)
+      (condition-case err
+          (let ((emacs-os-mcp--driving (if (emacs-os-mcp--call-now call)
+                                           call emacs-os-mcp--driving)))
+            (funcall (emacs-os-mcp--call-start call) call))
+        (error (emacs-os-mcp--drive-finish call (error-message-string err))))
+      (unless (emacs-os-mcp--call-timer call)
+        (setf (emacs-os-mcp--call-timer call)
+              (run-at-time 0.05 0.05 #'emacs-os-mcp--drive-poll call))))))
 
 (defun emacs-os-mcp--settled-p (settle)
-  "Return non-nil if Emacs has consumed our input and idled SETTLE seconds."
+  "Return non-nil if Emacs has read all queued input and idled SETTLE secs."
   (and (null unread-command-events)
-       (null emacs-os-mcp--drive-queue)
        (not executing-kbd-macro)
        (let ((idle (current-idle-time)))
          (and idle (>= (float-time idle) settle)))))
 
-(defun emacs-os-mcp--after-settle (respond what &optional settle timeout)
-  "When Emacs settles, call RESPOND with a report on WHAT happened.
-SETTLE is the idle time in seconds that counts as settled (default
-0.4); TIMEOUT gives up after that many seconds (default 30)."
-  (let* ((settle (or settle 0.4))
-         (deadline (+ (float-time) (min (or timeout 30) 55)))
-         (timer nil))
-    (setq timer
-          (run-at-time
-           0.05 0.05
-           (lambda ()
-             (let ((settled (emacs-os-mcp--settled-p settle))
-                   (late (> (float-time) deadline)))
-               (when (or settled late)
-                 (cancel-timer timer)
-                 (let ((unused emacs-os-mcp--answers))
-                   (setq emacs-os-mcp--answers nil)
-                   (when late
-                     (setq emacs-os-mcp--drive-queue nil))
-                   (funcall
-                    respond
+(defun emacs-os-mcp--drive-poll (call)
+  "Finish CALL once Emacs settles or its deadline passes."
+  (condition-case err
+      (let ((late (> (float-time) (emacs-os-mcp--call-deadline call))))
+        (when (or late (emacs-os-mcp--settled-p (emacs-os-mcp--call-settle call)))
+          (emacs-os-mcp--drive-finish call nil late)))
+    (error (emacs-os-mcp--drive-finish
+            call (format "Internal error while waiting: %s" (error-message-string err))))))
+
+(defun emacs-os-mcp--drive-finish (call refusal &optional late)
+  "Answer CALL and start the next one.
+REFUSAL, if non-nil, means nothing was done and is the error text.
+LATE means Emacs did not settle before the deadline."
+  (when-let* ((timer (emacs-os-mcp--call-timer call))) (cancel-timer timer))
+  (setf (emacs-os-mcp--call-timer call) t)
+  (let* ((ids (emacs-os-mcp--call-ids call))
+         (dropped (seq-filter (lambda (id) (assq id emacs-os-mcp--closures)) ids))
+         (unused (car (emacs-os-mcp--call-answers call)))
+         (failure (emacs-os-mcp--call-failure call)))
+    ;; Disarm: answers left over must not go to some later prompt, and
+    ;; closures that never ran must not run later by surprise.
+    (setcar (emacs-os-mcp--call-answers call) nil)
+    ;; Only this call injects closures while it runs, so whatever is
+    ;; left belongs to it (or was orphaned by dropped input).
+    (unless (emacs-os-mcp--call-now call)
+      (setq emacs-os-mcp--closures nil
+            unread-command-events (remq 'emacs-os-mcp-dispatch unread-command-events)))
+    (when (eq emacs-os-mcp--driving call) (setq emacs-os-mcp--driving nil))
+    (run-at-time 0 nil #'emacs-os-mcp--drive-next)
+    (funcall
+     (emacs-os-mcp--call-respond call)
+     (if refusal
+         (list :content (list (emacs-os-mcp-protocol-text refusal)) :is-error t)
+       (list :content
+             (list (emacs-os-mcp-protocol-text
                     (concat
-                     what
-                     (if late
-                         "\nEmacs did not settle before the timeout (still busy, or input still queued)."
-                       "")
-                     (if unused (format "\nUnused answers (no prompt asked for them): %S" unused) "")
+                     (if (and dropped (= (length dropped) (length ids)))
+                         "Nothing ran: Emacs discarded the queued input before reading it (pending input is dropped when a command signals an error). Try again."
+                       (emacs-os-mcp--call-what call))
+                     (when (and dropped (< (length dropped) (length ids)))
+                       "\nPart of the input was discarded before Emacs read it.")
+                     (when failure (concat "\nFailed: " failure))
+                     (when late "\nEmacs did not settle before the timeout (still busy, or input still queued).")
+                     (when unused (format "\nUnused answers (no prompt asked for them): %S" unused))
                      "\n\n"
-                     (emacs-os-mcp--state-text)))))))))))
+                     (condition-case err (emacs-os-mcp--state-text)
+                       (error (format "(state unavailable: %s)" (error-message-string err)))))))
+             :is-error (and (or failure dropped) t))))))
+
+;;; Answering prompts
+
+(defun emacs-os-mcp--key-prompt-p ()
+  "Return non-nil if the current minibuffer reads single keys (y/n etc.)."
+  (let ((def (key-binding "y")))
+    (and def (not (eq def 'self-insert-command)) (commandp def))))
+
+(defun emacs-os-mcp--deliver (mini answer)
+  "Give ANSWER to the prompt in minibuffer buffer MINI.
+Return nil on success, or a string saying why it could not be given."
+  (let ((window (active-minibuffer-window)))
+    (if (not (and window (buffer-live-p mini) (eq (window-buffer window) mini)))
+        "The prompt closed before the answer arrived"
+      (with-selected-window window
+        (let* ((key-prompt (emacs-os-mcp--key-prompt-p))
+               (answer (if (and key-prompt (member (downcase answer) '("yes" "no")))
+                           (substring (downcase answer) 0 1)
+                         answer))
+               (single (and (= (length answer) 1) (aref answer 0)))
+               (def (and single (key-binding (vector single)))))
+          (cond
+           ;; A key the prompt binds to its own command (y/n questions,
+           ;; save-some-buffers, read-char-from-minibuffer): press it.
+           ((and def (commandp def) (not (eq def 'self-insert-command)))
+            (setq unread-command-events (cons single unread-command-events))
+            nil)
+           (key-prompt
+            (format "This prompt reads single keys; %S is not one of them. Answer with one key, e.g. \"y\" or \"n\"" answer))
+           (t (delete-minibuffer-contents)
+              (insert answer)
+              (exit-minibuffer))))))))
+
+(defun emacs-os-mcp--answer-prompt ()
+  "Answer a newly opened prompt from the running command's answers."
+  (let ((cell emacs-os-mcp--answers))
+    (when (and (consp cell) (car cell)
+               (not (emacs-os-mcp-events-secret-minibuffer-p)))
+      (let ((answer (pop (car cell)))
+            (mini (current-buffer)))
+        (emacs-os-mcp-events-record 'prompt (format "answering with %S" answer))
+        (emacs-os-mcp--inject
+         (lambda ()
+           (let ((debug-on-error nil))
+             (when-let* ((failure (emacs-os-mcp--deliver mini answer)))
+               (emacs-os-mcp--note-failure (format "Answer %S: %s" answer failure))))))))))
+
+(defun emacs-os-mcp--candidates ()
+  "Return (CANDIDATES BASE TOTAL INDEX) for the current minibuffer, or nil.
+BASE is the input before the completed field (e.g. a directory)."
+  (cond
+   ((bound-and-true-p vertico--candidates)
+    (list vertico--candidates (or (bound-and-true-p vertico--base) "")
+          vertico--total vertico--index))
+   (minibuffer-completion-table
+    (let* ((contents (minibuffer-contents-no-properties))
+           (all (completion-all-completions
+                 contents minibuffer-completion-table
+                 minibuffer-completion-predicate (length contents)))
+           (base-size (or (cdr-safe (last all)) 0))
+           (cands (cl-loop for c on all collect (car c))))
+      (list cands (substring contents 0 (min base-size (length contents)))
+            (length cands) nil)))))
+
+;;; Acting tools
 
 (defun emacs-os-mcp--prefix (prefix)
   "Turn PREFIX from JSON (number or string like \"C-u\") into a prefix arg."
@@ -340,10 +492,12 @@ SETTLE is the idle time in seconds that counts as settled (default
 
 MCP Parameters:
   command - command name, e.g. \"find-file\" or \"jellyfin-browse-movies\"
-  answers - strings typed into the minibuffer prompts it opens, in order;
-      each is inserted and submitted exactly as given (use exact candidate
-      names). Prompts left unanswered stay open: see them in the result
-      and answer with the minibuffer tool.
+  answers - answers for the prompts it opens, in order.  Text prompts get
+      the string inserted and submitted exactly as given (use exact
+      candidate names); y/n and other key prompts get the key (\"y\",
+      \"n\"; \"yes\"/\"no\" also work).  Password prompts are never
+      answered.  Prompts left unanswered stay open: see them in the
+      result and answer with the minibuffer tool.
   prefix_arg - prefix argument: a number, \"-\", or \"C-u\" / \"C-u C-u\"
   settle_seconds - idle time that counts as done (default 0.4)
   timeout_seconds - give up waiting after this long (default 30, max 55)"
@@ -351,20 +505,21 @@ MCP Parameters:
     (unless (and cmd (commandp cmd))
       (emacs-os-mcp-protocol-tool-throw
        (format "%S is not a command. Use apropos to find one." command)))
-    (let ((respond (emacs-os-mcp-protocol-defer))
-          (prefix (emacs-os-mcp--prefix prefix_arg)))
-      (setq emacs-os-mcp--answers (mapcar (lambda (a) (format "%s" a)) answers))
-      (emacs-os-mcp--inject
-       (lambda ()
-         (let ((debug-on-error nil))
-           (setq this-command cmd
-                 real-this-command cmd
-                 prefix-arg nil)
-           (let ((current-prefix-arg prefix))
-             (command-execute cmd 'record)))))
-      (emacs-os-mcp--after-settle
-       respond (format "Ran M-x %s." command) settle_seconds timeout_seconds)
-      respond)))
+    (let ((prefix (emacs-os-mcp--prefix prefix_arg)))
+      (emacs-os-mcp--drive
+       (emacs-os-mcp-protocol-defer) (format "Ran M-x %s." command)
+       (lambda (call)
+         (emacs-os-mcp--inject
+          (lambda ()
+            (let ((debug-on-error nil)
+                  (emacs-os-mcp--answers (emacs-os-mcp--call-answers call)))
+              (setq this-command cmd real-this-command cmd prefix-arg prefix)
+              (command-execute cmd 'record)))))
+       :answers answers :settle settle_seconds :timeout timeout_seconds :check t))))
+
+(defun emacs-os-mcp--interrupt ()
+  "Quit whatever command is running, like a real \\`C-g'."
+  (run-at-time 0 nil (lambda () (setq quit-flag t))))
 
 (defun emacs-os-mcp-send-keys (keys &optional settle_seconds timeout_seconds)
   "Press KEYS, exactly as if typed at the keyboard.
@@ -372,16 +527,24 @@ MCP Parameters:
 MCP Parameters:
   keys - key sequence in `kbd' syntax, e.g. \"C-x C-f\", \"M-x\", \"RET\",
       \"q\", \"C-c C-c\", \"<down> <down> RET\".  Spaces separate keys, so
-      for literal text use type_text.
+      for literal text use type_text.  \"C-g\" alone also interrupts a
+      command that is busy.
   settle_seconds - idle time that counts as done (default 0.4)
   timeout_seconds - give up waiting after this long (default 30, max 55)"
-  (let ((events (listify-key-sequence (kbd keys)))
-        (respond (emacs-os-mcp-protocol-defer)))
+  (let ((events (listify-key-sequence (kbd keys))))
     (unless events (emacs-os-mcp-protocol-tool-throw "No keys given."))
-    (setq unread-command-events (append unread-command-events events))
-    (emacs-os-mcp--after-settle
-     respond (format "Pressed %s." keys) settle_seconds timeout_seconds)
-    respond))
+    (if (and (equal events '(7)) this-command)
+        ;; A command is running: a queued C-g would only be read as a key,
+        ;; so raise a real quit, as the keyboard does.
+        (emacs-os-mcp--drive
+         (emacs-os-mcp-protocol-defer) (format "Interrupted %s (quit)." this-command)
+         (lambda (_call) (emacs-os-mcp--interrupt))
+         :settle settle_seconds :timeout timeout_seconds :now t)
+      (emacs-os-mcp--drive
+       (emacs-os-mcp-protocol-defer) (format "Pressed %s." keys)
+       (lambda (_call)
+         (setq unread-command-events (append unread-command-events events)))
+       :settle settle_seconds :timeout timeout_seconds))))
 
 (defun emacs-os-mcp-type-text (text &optional settle_seconds)
   "Type TEXT character by character, as if typed at the keyboard.
@@ -390,59 +553,99 @@ Self-insert runs with all its hooks and electric pairs.
 MCP Parameters:
   text - literal text to type; newlines are typed as RET
   settle_seconds - idle time that counts as done (default 0.4)"
-  (let ((respond (emacs-os-mcp-protocol-defer)))
-    (setq unread-command-events
-          (append unread-command-events
-                  (mapcar (lambda (c) (pcase c (?\n ?\r) (_ c))) (string-to-list text))))
-    (emacs-os-mcp--after-settle
-     respond (format "Typed %d characters." (length text)) settle_seconds 55)
-    respond))
+  (let ((events (mapcar (lambda (c) (pcase c (?\n ?\r) (_ c))) (string-to-list text))))
+    (emacs-os-mcp--drive
+     (emacs-os-mcp-protocol-defer) (format "Typed %d characters." (length text))
+     (lambda (_call)
+       (setq unread-command-events (append unread-command-events events)))
+     :settle settle_seconds :timeout 55)))
 
 (defun emacs-os-mcp-minibuffer (action &optional text index)
   "Act on the open minibuffer prompt.
 
 MCP Parameters:
-  action - \"answer\" (replace input with TEXT and submit it),
+  action - \"answer\" (replace input with TEXT and submit it; on y/n and
+      other key prompts, press the key TEXT),
       \"insert\" (replace input with TEXT, do not submit),
       \"select\" (submit candidate number INDEX, 0-based as listed),
-      \"cancel\" (abort the prompt, like C-g),
+      \"cancel\" (abort the innermost prompt, like C-g),
       \"top-level\" (leave every prompt and recursive edit, like C-])
   text - the text for answer or insert
   index - candidate number for select"
-  (let ((window (active-minibuffer-window)))
-    (unless (or window (member action '("top-level")))
-      (emacs-os-mcp-protocol-tool-throw "No minibuffer prompt is open."))
-    (let ((respond (emacs-os-mcp-protocol-defer)))
-      (emacs-os-mcp--inject
-       (lambda ()
-         (let ((window (active-minibuffer-window)))
-           (pcase action
-             ((or "answer" "insert")
-              (with-selected-window window
-                (delete-minibuffer-contents)
-                (insert (or text ""))
-                (when (equal action "answer") (exit-minibuffer))))
-             ("select"
-              (with-selected-window window
-                (let* ((cands (if (bound-and-true-p vertico--candidates)
-                                  vertico--candidates
-                                (let ((all (completion-all-completions
-                                            (minibuffer-contents)
-                                            minibuffer-completion-table
-                                            minibuffer-completion-predicate
-                                            (length (minibuffer-contents)))))
-                                  (when (last all) (setcdr (last all) nil))
-                                  all)))
-                       (choice (and index (nth index cands))))
-                  (unless choice (user-error "No candidate number %s" index))
-                  (delete-minibuffer-contents)
-                  (insert (substring-no-properties choice))
-                  (exit-minibuffer))))
-             ("cancel" (with-selected-window window (abort-recursive-edit)))
-             ("top-level" (top-level))
-             (_ (user-error "Unknown minibuffer action %s" action))))))
-      (emacs-os-mcp--after-settle respond (format "Minibuffer %s." action))
-      respond)))
+  (unless (or (active-minibuffer-window) (equal action "top-level"))
+    (emacs-os-mcp-protocol-tool-throw "No minibuffer prompt is open."))
+  (when (and (member action '("answer" "insert")) (null text))
+    (emacs-os-mcp-protocol-tool-throw (format "Action %s needs text." action)))
+  (when (and (equal action "select") (null index))
+    (emacs-os-mcp-protocol-tool-throw "Action select needs index."))
+  (let ((respond (emacs-os-mcp-protocol-defer))
+        (what (format "Minibuffer %s." action)))
+    (pcase action
+      ;; Escapes run from a timer, so they work even while a command is
+      ;; reading keys itself or earlier actions are still settling.
+      ("top-level"
+       (emacs-os-mcp--drive respond what
+                            (lambda (_call) (run-at-time 0 nil #'top-level))
+                            :now t))
+      ("cancel"
+       (emacs-os-mcp--drive respond what
+                            (lambda (_call)
+                              (run-at-time 0 nil (lambda ()
+                                                   (when (active-minibuffer-window)
+                                                     (abort-recursive-edit)))))
+                            :now t))
+      ((or "answer" "insert" "select")
+       (emacs-os-mcp--drive
+        respond what
+        (lambda (_call)
+          (emacs-os-mcp--inject
+           (lambda ()
+             (let ((debug-on-error nil)
+                   (window (active-minibuffer-window)))
+               (condition-case err
+                   (if (not window)
+                       (emacs-os-mcp--note-failure "The prompt closed before the action arrived")
+                     (pcase action
+                       ("answer"
+                        (when-let* ((failure (emacs-os-mcp--deliver (window-buffer window) text)))
+                          (emacs-os-mcp--note-failure failure)))
+                       ("insert"
+                        (with-selected-window window
+                          (delete-minibuffer-contents)
+                          (insert text)))
+                       ("select"
+                        (with-selected-window window
+                          (pcase-let* ((`(,cands ,base . ,_) (emacs-os-mcp--candidates))
+                                       (choice (and (>= index 0) (nth index cands))))
+                            (if (not choice)
+                                (emacs-os-mcp--note-failure
+                                 (format "No candidate number %d (%d listed)" index (length cands)))
+                              (delete-minibuffer-contents)
+                              (insert base (substring-no-properties (format "%s" choice)))
+                              (exit-minibuffer)))))))
+                 (error (emacs-os-mcp--note-failure (error-message-string err))))))))
+        :check t))
+      (_ (emacs-os-mcp-protocol-tool-throw (format "Unknown minibuffer action %s" action))))
+    respond))
+
+(defun emacs-os-mcp-tools-enable ()
+  "Install the dispatch key and the prompt answerer."
+  (define-key global-map [emacs-os-mcp-dispatch] #'emacs-os-mcp--dispatch)
+  (add-hook 'minibuffer-setup-hook #'emacs-os-mcp--answer-prompt))
+
+(defun emacs-os-mcp-tools-disable ()
+  "Remove the dispatch key and the prompt answerer; drop pending calls."
+  (remove-hook 'minibuffer-setup-hook #'emacs-os-mcp--answer-prompt)
+  (define-key global-map [emacs-os-mcp-dispatch] nil t)
+  (dolist (call (cons emacs-os-mcp--driving emacs-os-mcp--drive-queue))
+    (when call
+      (when (timerp (emacs-os-mcp--call-timer call))
+        (cancel-timer (emacs-os-mcp--call-timer call)))
+      (setcar (emacs-os-mcp--call-answers call) nil)))
+  (setq emacs-os-mcp--driving nil
+        emacs-os-mcp--drive-queue nil
+        emacs-os-mcp--closures nil
+        unread-command-events (remq 'emacs-os-mcp-dispatch unread-command-events)))
 
 ;;; Eval
 
@@ -507,7 +710,7 @@ MCP Parameters:
         (unless (and (not include_hidden) (string-prefix-p " " name))
           (with-current-buffer b
             (push (format "%s  [%s] %d chars%s%s%s"
-                          name (format-mode-line mode-name) (buffer-size)
+                          name (format-mode-line mode-name nil nil b) (buffer-size)
                           (if buffer-file-name (concat "  " (abbreviate-file-name buffer-file-name)) "")
                           (if (and buffer-file-name (buffer-modified-p)) "  modified" "")
                           (if (get-buffer-window b 'visible) "  visible" ""))
@@ -549,6 +752,18 @@ MCP Parameters:
                   (string-join (nreverse lines) "\n"))
           max_chars))))))
 
+(defun emacs-os-mcp--check-editable ()
+  "Refuse to edit the current buffer when editing would ask the user."
+  (when (and buffer-file-name (file-exists-p buffer-file-name))
+    (unless (verify-visited-file-modtime)
+      (emacs-os-mcp-protocol-tool-throw
+       (format "%s changed on disk since it was visited. Revert it first (run_command revert-buffer) or edit through run_command so the question can be answered."
+               (buffer-name))))
+    (let ((owner (file-locked-p buffer-file-name)))
+      (when (stringp owner)
+        (emacs-os-mcp-protocol-tool-throw
+         (format "%s is locked by %s (another Emacs is editing it)." (buffer-name) owner))))))
+
 (defun emacs-os-mcp-buffer-edit (buffer old_text new_text &optional replace_all inhibit_read_only)
   "Replace exact text in a buffer (one undoable change), like a precise edit.
 
@@ -562,7 +777,9 @@ MCP Parameters:
     (save-excursion
       (save-restriction
         (widen)
-        (let ((count 0) (inhibit-read-only inhibit_read_only) positions)
+        (let ((count 0) (inhibit-read-only inhibit_read_only) (case-fold-search nil)
+              positions)
+          (emacs-os-mcp--check-editable)
           (goto-char (point-min))
           (while (search-forward old_text nil t)
             (push (match-beginning 0) positions))
@@ -591,6 +808,7 @@ MCP Parameters:
   buffer - buffer name (default: the selected window's buffer)
   where - \"point\" (default), \"start\", \"end\", or a line number like \"12\""
   (with-current-buffer (emacs-os-mcp--buffer buffer)
+    (emacs-os-mcp--check-editable)
     (let ((pos (pcase where
                  ((or 'nil "point") (point))
                  ("start" (point-min))
@@ -613,29 +831,31 @@ MCP Parameters:
   line - line to go to
   column - column to go to
   other_window - true to show it in another window (like C-x 4 f)"
-  (let ((respond (emacs-os-mcp-protocol-defer))
-        (file (expand-file-name path (with-current-buffer (window-buffer (selected-window))
+  (let ((file (expand-file-name path (with-current-buffer (window-buffer (selected-window))
                                        default-directory))))
-    (emacs-os-mcp--inject
-     (lambda ()
-       (let ((debug-on-error nil))
-         (if other_window (find-file-other-window file) (find-file file))
-         (when line (goto-char (point-min)) (forward-line (1- line)))
-         (when column (move-to-column column)))))
-    (emacs-os-mcp--after-settle respond (format "Opened %s." file))
-    respond))
+    (emacs-os-mcp--drive
+     (emacs-os-mcp-protocol-defer) (format "Opened %s." file)
+     (lambda (_call)
+       (emacs-os-mcp--inject
+        (lambda ()
+          (let ((debug-on-error nil))
+            (if other_window (find-file-other-window file) (find-file file))
+            (when line (goto-char (point-min)) (forward-line (1- line)))
+            (when column (move-to-column column))))))
+     :check t)))
 
 (defun emacs-os-mcp-buffer-save (&optional buffer)
   "Save a buffer to its file, like C-x C-s (save hooks run; prompts are visible).
 
 MCP Parameters:
   buffer - buffer name (default: the selected window's buffer)"
-  (let ((b (emacs-os-mcp--buffer buffer))
-        (respond (emacs-os-mcp-protocol-defer)))
-    (emacs-os-mcp--inject
-     (lambda () (let ((debug-on-error nil)) (with-current-buffer b (save-buffer)))))
-    (emacs-os-mcp--after-settle respond (format "Saved %s." (buffer-name b)))
-    respond))
+  (let ((b (emacs-os-mcp--buffer buffer)))
+    (emacs-os-mcp--drive
+     (emacs-os-mcp-protocol-defer) (format "Saved %s." (buffer-name b))
+     (lambda (_call)
+       (emacs-os-mcp--inject
+        (lambda () (let ((debug-on-error nil)) (with-current-buffer b (save-buffer))))))
+     :check t)))
 
 (defun emacs-os-mcp-buffer-kill (buffer &optional force)
   "Kill a buffer, like C-x k.
@@ -643,15 +863,16 @@ MCP Parameters:
 MCP Parameters:
   buffer - buffer name
   force - true to discard unsaved changes without asking"
-  (let ((b (emacs-os-mcp--buffer buffer))
-        (respond (emacs-os-mcp-protocol-defer)))
-    (emacs-os-mcp--inject
-     (lambda ()
-       (let ((debug-on-error nil))
-         (when force (with-current-buffer b (set-buffer-modified-p nil)))
-         (kill-buffer b))))
-    (emacs-os-mcp--after-settle respond (format "Killed %s." buffer))
-    respond))
+  (let ((b (emacs-os-mcp--buffer buffer)))
+    (emacs-os-mcp--drive
+     (emacs-os-mcp-protocol-defer) (format "Killed %s." buffer)
+     (lambda (_call)
+       (emacs-os-mcp--inject
+        (lambda ()
+          (let ((debug-on-error nil))
+            (when force (with-current-buffer b (set-buffer-modified-p nil)))
+            (kill-buffer b)))))
+     :check t)))
 
 ;;; Waiting
 
@@ -664,6 +885,10 @@ MCP Parameters:
       window, frame, error, message, prompt, media
   buffer - done when a buffer whose name matches this regexp is visible
   timeout_seconds - give up after this long (default 20, max 55)"
+  (when buffer
+    (condition-case err (string-match-p buffer "")
+      (invalid-regexp (emacs-os-mcp-protocol-tool-throw
+                       (format "Bad buffer regexp: %s" (error-message-string err))))))
   (let* ((respond (emacs-os-mcp-protocol-defer))
          (start-seq emacs-os-mcp-events--seq)
          (types (mapcar #'intern event_types))
@@ -674,35 +899,44 @@ MCP Parameters:
           (run-at-time
            0.1 0.1
            (lambda ()
-             (let* ((hit-form (and form (ignore-errors (let ((debug-on-error nil))
-                                                         (eval form t)))))
-                    (hit-event (and types (emacs-os-mcp-events-since start-seq types)))
-                    (hit-buffer (and buffer
-                                     (seq-find (lambda (w) (string-match-p
-                                                            buffer (buffer-name (window-buffer w))))
-                                               (window-list-1 nil 'never 'visible))))
-                    (late (> (float-time) deadline)))
-               (when (or hit-form hit-event hit-buffer late)
-                 (cancel-timer timer)
-                 (funcall respond
-                          (concat (cond (hit-form (format "Condition met: %s"
-                                                          (emacs-os-mcp--print hit-form 500)))
-                                        (hit-event "Event arrived.")
-                                        (hit-buffer (format "Buffer %s is visible."
-                                                            (buffer-name (window-buffer hit-buffer))))
-                                        (t "Timed out; nothing matched."))
-                                  "\n\n" (emacs-os-mcp--state-text))))))))
+             (condition-case err
+                 (let* ((late (> (float-time) deadline))
+                        (hit-form (and form (ignore-errors (let ((debug-on-error nil))
+                                                             (eval form t)))))
+                        (hit-event (and types (emacs-os-mcp-events-since start-seq types)))
+                        (hit-buffer (and buffer
+                                         (seq-find (lambda (w) (string-match-p
+                                                                buffer (buffer-name (window-buffer w))))
+                                                   (window-list-1 nil 'never 'visible)))))
+                   (when (or hit-form hit-event hit-buffer late)
+                     (cancel-timer timer)
+                     (funcall respond
+                              (concat (cond (hit-form (format "Condition met: %s"
+                                                              (emacs-os-mcp--print hit-form 500)))
+                                            (hit-event "Event arrived.")
+                                            (hit-buffer (format "Buffer %s is visible."
+                                                                (buffer-name (window-buffer hit-buffer))))
+                                            (t "Timed out; nothing matched."))
+                                      "\n\n" (emacs-os-mcp--state-text)))))
+               (error (cancel-timer timer)
+                      (funcall respond (list :content (list (emacs-os-mcp-protocol-text
+                                                             (format "wait failed: %s" (error-message-string err))))
+                                             :is-error t)))))))
     respond))
 
 ;;; Learning: the help system
 
 (defun emacs-os-mcp--help-text (thunk)
-  "Run THUNK, which fills *Help*, and return the help text."
-  (let ((help-window-select nil))
-    (save-window-excursion
-      (funcall thunk)
-      (with-current-buffer (help-buffer)
-        (buffer-substring-no-properties (point-min) (point-max))))))
+  "Run THUNK, which fills the help buffer, and return the help text.
+The help goes to a hidden buffer, so the user's *Help* is left alone."
+  (let ((buf (get-buffer-create " *emacs-os-mcp-help*"))
+        (help-window-select nil)
+        (inhibit-message t)
+        (message-log-max nil))
+    (cl-letf (((symbol-function 'help-buffer) (lambda () (buffer-name buf))))
+      (save-window-excursion (funcall thunk)))
+    (with-current-buffer buf
+      (buffer-substring-no-properties (point-min) (point-max)))))
 
 (defun emacs-os-mcp-describe (name &optional kind buffer)
   "Read Emacs help for something, like C-h f / C-h v / C-h k / C-h m.
@@ -800,14 +1034,16 @@ MCP Parameters:
                                 (error-message-string err)))))))
     (prog1
         (with-current-buffer (car loc)
-          (save-excursion
-            (goto-char (or (cdr loc) (point-min)))
-            (let ((start (point)))
-              (forward-line (or context_lines 60))
-              (format "%s:%d\n%s"
-                      (or buffer-file-name (buffer-name))
-                      (line-number-at-pos start t)
-                      (buffer-substring-no-properties start (point))))))
+          (save-restriction
+            (widen)
+            (save-excursion
+              (goto-char (or (cdr loc) (point-min)))
+              (let ((start (point)))
+                (forward-line (or context_lines 60))
+                (format "%s:%d\n%s"
+                        (or buffer-file-name (buffer-name))
+                        (line-number-at-pos start t)
+                        (buffer-substring-no-properties start (point)))))))
       ;; Do not leave a source buffer behind that the user never opened.
       (unless (memq (car loc) before) (kill-buffer (car loc))))))
 

@@ -33,13 +33,18 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
 
 - **emacs-os-mcp.el** is the entry point. It holds the `defcustom`s, `emacs-os-mcp-mode` (a global minor mode that starts and stops everything), the token file, `emacs-os-mcp-instructions` (sent to clients; keep it under 4096 chars) and the client setup commands.
 - **emacs-os-mcp-http.el** is HTTP/1.1 on `make-network-process` (`:coding 'binary`, so lengths are bytes).
-  - The filter only parses and queues.
-  - `emacs-os-mcp-http--run-next` runs requests from a timer, wrapped in `with-local-quit`.
+  - Anything local can connect, so the filter is hostile-input code. It never signals (`condition-case` around everything, errors become 400), parses strictly (Content-Length digits only, chunk sizes hex only), and caps the head (64 KB), body (16 MB), live connections (32) and time to send a request (10 s).
+  - `emacs-os-mcp-http--check` runs Origin, Host, path, token, method and protocol-version checks as soon as the head is parsed, before any body is read.
+  - Body bytes are collected in a list and joined once; never re-concatenate per chunk.
+  - Requests run from a timer (`emacs-os-mcp-http--run-one`), wrapped in `with-local-quit`. Normally one at a time, but `emacs-os-mcp-http--running` is a stack of recursion depths: a request may start while another is blocked in a nested command loop (a sync eval waiting in a prompt), so the prompt can still be answered.
+  - Every request gets exactly one reply: the `unwind-protect` in `--run-one` sends an isError result when a tool exits non-locally (`top-level`, a `throw`, a quit). The protocol returns `deferred` for tools that answer later; nil means nothing was sent.
+  - `notifications/cancelled` is handled in the filter path and drops the queued request it names. Requests from clients that hung up are skipped.
   - Responses: JSON or 202. GET and DELETE get 405. A request with an `Origin` header gets 403. A bad token gets 401. Never send a 5xx: Claude Code's protocol probe treats a 5xx as a connection failure.
 - **emacs-os-mcp-protocol.el** is a hard fork of mcp-server-lib.el 0.5.0 (GPLv3, credited in the header).
   - Tool schemas come from the handler's `MCP Parameters:` docstring block, plus `:param-schemas`.
   - It handles `initialize` (version negotiation), `ping`, `tools/list` and `tools/call`.
-  - Tool failures come back as results with `isError: true`, never as JSON-RPC errors.
+  - Tool failures, including arguments that fail the schema, come back as results with `isError: true`. JSON-RPC errors are only for unknown tools and malformed requests.
+  - It does not bind `debug-on-error`: a plain `condition-case` already keeps the debugger out, and binding it would swallow an agent's `(setq debug-on-error ...)`.
   - Deferred results go through `emacs-os-mcp-protocol-defer`.
   - It uses `json.el` for encoding, so use `:json-false` for false and vectors for arrays.
 - **emacs-os-mcp-events.el** is the event journal: window and frame changes, `command-error-function`, `set-message-functions`, minibuffer open and close, and EMMS. `emacs-os-mcp--append-events` adds the new events to every tool result.
@@ -49,15 +54,20 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
 
 - **Act through the command loop, not around it.** Anything a person would do interactively (commands, keys, answering prompts, visiting files, saving) is injected as input:
   - keys go onto `unread-command-events`;
-  - closures are queued by `emacs-os-mcp--inject` and run by the private event `[emacs-os-mcp-dispatch]`, which is bound in `global-map`.
-  
+  - closures are queued by `emacs-os-mcp--inject` and run by the private event `emacs-os-mcp-dispatch`, which `emacs-os-mcp-mode` binds in `global-map`.
+
   That way hooks, undo boundaries, completion UIs and prompts behave as they do for the user.
-- **Never block on input inside a tool.** A tool that acts defers its reply (`emacs-os-mcp-protocol-defer`) and answers from `emacs-os-mcp--after-settle`. Emacs counts as settled when it is idle for `settle_seconds` with no queued input. The reply is the state snapshot, so the agent sees an open prompt instead of a hung request.
-- **Prompt answers** come from `emacs-os-mcp--answers` through `minibuffer-setup-hook`. Each answer is inserted and then `exit-minibuffer` is called. Calling `exit-minibuffer` directly inside the setup hook fails, because the recursive edit doesn't exist yet. Leftover answers are cleared when a tool settles.
+- **The dispatch event must stay a plain symbol.** A list event such as `(emacs-os-mcp-dispatch ID)` is treated like a mouse click: its second element is read as a buffer position (`args-out-of-range` in short buffers), and `y-or-n-p` answers it with a dialog box.
+- **Driving calls run one at a time** (`emacs-os-mcp--drive`). Each call injects its input, waits until Emacs settles, reports, and only then does the next call start. Emacs drops pending input when a command signals, so a finished call clears every closure and dispatch event it left and reports the ones that never ran. Escapes (`minibuffer` cancel and top-level, `send_keys "C-g"` during a command) pass `:now`, skip the queue and run from a timer, so they work while a command is busy or reading keys.
+- **Do not inject into a modal reader.** `emacs-os-mcp--modal-reader` refuses closure injection while a transient menu is open, a key sequence is half typed, or a command is reading keys itself (`this-command` is non-nil while Emacs waits). In those cases the agent answers with `send_keys`.
+- **Never block on input inside a tool.** A tool that acts defers its reply (`emacs-os-mcp-protocol-defer`) and answers when its driving call finishes. Emacs counts as settled when it is idle for `settle_seconds` with no queued input. The reply is the state snapshot, so the agent sees an open prompt instead of a hung request.
+- **Prompt answers belong to one call.** `run_command` let-binds `emacs-os-mcp--answers` to its call's cell around `command-execute`, and the call disarms the cell when it finishes. `minibuffer-setup-hook` pops an answer and injects a closure that delivers it. Calling `exit-minibuffer` directly inside the setup hook fails, because the recursive edit doesn't exist yet. `emacs-os-mcp--deliver` presses a single-key answer as a key when the prompt binds that key to its own command (y/n, `save-some-buffers`), maps "yes"/"no" to y/n, and otherwise inserts the text and exits.
+- **Secrets stay hidden.** Password prompts (`emacs-os-mcp-events-secret-minibuffer-p`) are never answered automatically, and their input never reaches the journal or the state snapshot.
 - **Read-only tools** (state, buffer_read, help) run directly in the request timer.
 - **Bound every output.** Use `emacs-os-mcp--clip`, `emacs-os-mcp--print` (with `print-length` / `print-level` / `print-circle`) and `emacs-os-mcp--redact` (Jellyfin `api_key`).
 - **Timeouts:** Claude Code waits 60 s for the first byte by default, so waits are capped at 55 s.
-- **Errors:** the user's config has `debug-on-error t`. Bind `debug-on-error nil` around work the agent triggers, or a `*Backtrace*` recursive edit will catch it.
+- **Errors:** the user's config has `debug-on-error t`. Bind `debug-on-error nil` inside injected closures and timer bodies that nothing catches, or a `*Backtrace*` recursive edit will catch the error. Code under the protocol's `condition-case` needs no binding.
+- **Window positions can be stale** until the next redisplay (`window-end` of a buffer just switched in). Clamp them to the buffer before using them.
 
 ## Development Notes
 
@@ -109,7 +119,7 @@ All Elisp follows the GNU Coding Standards and the Emacs Lisp Tips and Conventio
 To add a tool:
 1. Write `emacs-os-mcp-<name>` in `emacs-os-mcp-tools.el`, with an `MCP Parameters:` section.
 2. Register it in `emacs-os-mcp-tools-register` with a model-facing `:description`, `:annotations` (`ro` for read-only, `act` otherwise) and `:param-schemas` for every non-string parameter (`integer`, `boolean`, `array` with `items`, `enum`).
-3. If it acts interactively, inject through `emacs-os-mcp--inject` or `unread-command-events`, return `(emacs-os-mcp-protocol-defer)`, and answer through `emacs-os-mcp--after-settle`.
+3. If it acts interactively, wrap it in `emacs-os-mcp--drive`. Its start function injects through `emacs-os-mcp--inject` or `unread-command-events`. Pass `:check t` when it injects closures. Return what `emacs-os-mcp--drive` returns.
 4. Mention it in `emacs-os-mcp-instructions` if the agent would otherwise not know when to use it, and in the README tool table.
 
 ## Keeping Docs in Sync
