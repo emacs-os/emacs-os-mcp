@@ -62,20 +62,6 @@ emacs-os-mcp is built around the user's own loop: act, look, react.
   loopback, with a bearer token, and checks Origin and Host to stop DNS
   rebinding. Claude Code and OpenCode connect by URL alone.
 
-Other projects, as of December 2026:
-
-| Project | Runs | Talks over | Focus |
-|---|---|---|---|
-| [claude-code-ide.el](https://github.com/manzaltu/claude-code-ide.el) | in Emacs | Claude Code's IDE protocol | Claude Code integration: open file and selection, ediff review of edits, diagnostics, xref, tree-sitter |
-| [mcp-emacs](https://github.com/gbastkowski/mcp-emacs) | in Emacs | HTTP (web-server package) | 40+ editing, xref, project and Org tools on the current buffer, plus `eval` |
-| [emacs-mcp-server](https://github.com/rhblind/emacs-mcp-server) | in Emacs | Unix socket, via socat or a wrapper | `eval-elisp`, diagnostics and Org tools, behind a function blocklist and permission prompts |
-| [mcp-server-lib.el](https://github.com/laurynas-biveinis/mcp-server-lib.el) with [elisp-dev-mcp](https://github.com/laurynas-biveinis/elisp-dev-mcp) and [org-mcp](https://github.com/laurynas-biveinis/org-mcp) | in Emacs | stdio through an emacsclient script | a library for writing MCP servers in Lisp; Elisp development and Org tools |
-| [thornjad](https://github.com/thornjad/emacs-mcp-server)'s and [vivekhaldar](https://github.com/vivekhaldar/emacs-mcp-server)'s emacs-mcp-server | outside Emacs (Python) | emacsclient | evaluating Lisp in a running Emacs |
-
-Pick one of those if you want an IDE bridge, Org tooling or guard
-rails. emacs-os-mcp has no allowlist, no ediff review and no Org tools.
-It is for handing the agent the keyboard.
-
 ## Install
 
 Emacs 30.1 or newer. Screenshots need a cairo build.
