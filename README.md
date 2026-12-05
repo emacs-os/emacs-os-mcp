@@ -1,5 +1,7 @@
 # emacs-os-mcp
 
+https://github.com/user-attachments/assets/fdb2aeda-ed8c-4570-8f6f-dbaa72fb033a
+
 Let an AI agent live inside your Emacs.
 
 emacs-os-mcp runs a [Model Context Protocol](https://modelcontextprotocol.io)
