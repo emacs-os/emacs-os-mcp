@@ -1,6 +1,7 @@
 EMACS ?= emacs
 
-EL = emacs-os-mcp-protocol.el emacs-os-mcp-http.el emacs-os-mcp-events.el \
+EL = emacs-os-mcp-protocol.el emacs-os-mcp-http.el emacs-os-mcp-registry.el \
+     emacs-os-mcp-events.el \
      emacs-os-mcp-tools.el emacs-os-mcp-slime.el emacs-os-mcp.el
 
 test: checkparens bytecompile

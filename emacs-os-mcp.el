@@ -48,6 +48,14 @@
 ;;
 ;;   M-x emacs-os-mcp-claude-code-setup   ; a `claude mcp add' command
 ;;   M-x emacs-os-mcp-opencode-setup      ; an opencode.json "mcp" entry
+;;
+;; Several Emacsen can run the server at once.  Each gets a name
+;; (`emacs-os-mcp-instance-name', or "main", "emacs2"...), the first
+;; holds `emacs-os-mcp-port' and forwards calls for the others, and the
+;; agent picks one with the `emacs' argument every tool has.  Name an
+;; Emacs at launch with
+;;
+;;   emacs --eval '(setq emacs-os-mcp-instance-name "mail")'
 
 ;;; Code:
 
@@ -57,6 +65,7 @@
 (require 'emacs-os-mcp-http)
 (require 'emacs-os-mcp-events)
 (require 'emacs-os-mcp-tools)
+(require 'emacs-os-mcp-registry)
 ;; Optional: the Common Lisp tools (SLIME itself is never loaded here).
 (require 'emacs-os-mcp-slime nil t)
 
@@ -71,8 +80,33 @@
   :prefix "emacs-os-mcp-")
 
 (defcustom emacs-os-mcp-port 8731
-  "TCP port on 127.0.0.1 the MCP server listens on."
+  "TCP port on 127.0.0.1 of the front door, the one URL clients use.
+The first Emacs to start listens here and forwards calls meant for the
+others; every Emacs also listens on a free port of its own."
   :type 'integer)
+
+(defcustom emacs-os-mcp-instance-name nil
+  "Name of this Emacs among the Emacsen serving MCP, or nil.
+nil picks \"main\" if it is free, else \"emacs2\", \"emacs3\"...  A name
+another live Emacs already has gets a number added (\"mail2\").  Names
+are 1-32 characters of A-Z a-z 0-9 _ . - and the agent passes them as
+the `emacs' argument of a tool.  Setting this variable while the server
+runs renames this Emacs within `emacs-os-mcp-failover-seconds', so
+  emacs --eval \='(setq emacs-os-mcp-instance-name \"mail\")\='
+works whenever the server starts.  See `emacs-os-mcp-rename-instance'."
+  :type '(choice (const :tag "Automatic" nil) string))
+
+(defcustom emacs-os-mcp-registry-directory nil
+  "Directory holding one file per running Emacs, or nil for automatic.
+Automatic is $XDG_RUNTIME_DIR/emacs-os-mcp, else emacs-os-mcp-instances
+in `user-emacs-directory'.  Each front-door port has its own
+subdirectory, so Emacsen on different ports never see each other."
+  :type '(choice (const :tag "Automatic" nil) directory))
+
+(defcustom emacs-os-mcp-failover-seconds 1
+  "Seconds between checks for a free front door and a changed name.
+Each check is a failed bind and a few cheap lookups."
+  :type 'number)
 
 (defcustom emacs-os-mcp-token-file (locate-user-emacs-file "emacs-os-mcp-token")
   "File holding the bearer token clients must send.
@@ -141,23 +175,27 @@ User media: jellyfin-* commands browse and play movies/shows/music (completing-r
   (interactive)
   (emacs-os-mcp-protocol-clear-tools)
   (emacs-os-mcp-tools-register)
+  (emacs-os-mcp-registry-register)
   (let ((lisp (and (featurep 'emacs-os-mcp-slime) (emacs-os-mcp-slime-register))))
     (setq emacs-os-mcp-protocol-server-info
           `((name . "emacs-os-mcp") (title . "Live Emacs") (version . ,emacs-os-mcp-version))
           emacs-os-mcp-protocol-instructions
           (concat emacs-os-mcp-instructions (and lisp emacs-os-mcp-slime-instructions))
           emacs-os-mcp-protocol-result-filter #'emacs-os-mcp--append-events))
-  ;; Listen first: if the port is taken, nothing else gets installed.
-  (emacs-os-mcp-http-start emacs-os-mcp-port (emacs-os-mcp-token))
+  ;; Listen first: if that fails, nothing else gets installed.  A taken
+  ;; front-door port is normal: another Emacs is the front door.
+  (emacs-os-mcp-registry-start emacs-os-mcp-instance-name emacs-os-mcp-port
+                               (emacs-os-mcp-token)
+                               (emacs-os-mcp-registry-directory emacs-os-mcp-port))
   (emacs-os-mcp-events-start)
   (emacs-os-mcp-tools-enable)
   (when (featurep 'emacs-os-mcp-slime) (emacs-os-mcp-slime-enable))
-  (message "emacs-os-mcp listening on %s" (emacs-os-mcp-url)))
+  (message "emacs-os-mcp: %s" (emacs-os-mcp-registry-status)))
 
 (defun emacs-os-mcp-stop ()
   "Stop the MCP server."
   (interactive)
-  (emacs-os-mcp-http-stop)
+  (emacs-os-mcp-registry-stop)
   (emacs-os-mcp-tools-disable)
   (when (featurep 'emacs-os-mcp-slime) (emacs-os-mcp-slime-disable))
   (emacs-os-mcp-events-stop)
@@ -175,8 +213,7 @@ User media: jellyfin-* commands browse and play movies/shows/music (completing-r
                (setq emacs-os-mcp-mode nil)
                (display-warning
                 'emacs-os-mcp
-                (format "Not started: %s.  If port %d is in use by something else, clients configured for it may send their token there; set `emacs-os-mcp-port' or free the port."
-                        (error-message-string err) emacs-os-mcp-port)
+                (format "Not started: %s" (error-message-string err))
                 :error)))
     (emacs-os-mcp-stop)))
 
@@ -188,17 +225,30 @@ User media: jellyfin-* commands browse and play movies/shows/music (completing-r
       (plist-put (copy-sequence result) :content
                  (append (plist-get result :content)
                          (list (emacs-os-mcp-protocol-text
-                                (concat "── events since your last call ──\n"
+                                (concat (if emacs-os-mcp-registry--name
+                                            (format "── events in Emacs \"%s\" since your last call ──\n"
+                                                    emacs-os-mcp-registry--name)
+                                          "── events since your last call ──\n")
                                         (emacs-os-mcp--redact
                                          (emacs-os-mcp-events-format events))))))))))
 
 (defun emacs-os-mcp-status ()
-  "Show whether the server runs, where, and recent requests."
+  "Show this Emacs's name and role, the other Emacsen, and tool counts."
   (interactive)
-  (message "emacs-os-mcp: %s, %d tools, %d events recorded"
-           (if (emacs-os-mcp-http-running-p) (concat "listening on " (emacs-os-mcp-url)) "stopped")
+  (message "emacs-os-mcp: %s; %d tools, %d events recorded"
+           (emacs-os-mcp-registry-status)
            (hash-table-count emacs-os-mcp-protocol--tools)
            emacs-os-mcp-events--seq))
+
+(defun emacs-os-mcp-rename-instance (name)
+  "Rename this Emacs to NAME, the name agents pass as `emacs'."
+  (interactive
+   (list (read-string (format "Rename this Emacs (now \"%s\") to: "
+                              (or emacs-os-mcp-registry--name "?")))))
+  (emacs-os-mcp-registry-rename name)
+  ;; Keep the heartbeat from renaming it back.
+  (setq emacs-os-mcp-instance-name name
+        emacs-os-mcp-registry--wanted name))
 
 ;;; Client setup
 
