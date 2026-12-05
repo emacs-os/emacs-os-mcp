@@ -121,6 +121,7 @@ Created with a random token, readable only by you, on first start."
 
 (defconst emacs-os-mcp-instructions
   "You are inside the user's live GNU Emacs; these tools are your hands and eyes in it, exactly like the user at the keyboard. The user watches the same screen.
+Several Emacsen may run (e.g. one per project, one for mail and Org). `emacs_list` names them and shows each one's project, buffer and frame. Every tool takes an optional `emacs` argument, the name of the Emacs to act in; without it you act in the default one. Call emacs_list when the user refers to another Emacs or a project you cannot see.
 Look: call `state` first and whenever unsure (windows, cursor, open prompt with candidates, echo area, media). `screenshot` shows images (galleries, posters, web pages). `buffer_read` reads any buffer; *Messages* (tail_lines) shows what happened.
 Act like a person: `run_command` = M-x with `answers` for its prompts; `send_keys` for keys in any mode (q, n, RET, C-c C-c, y/n questions, transient menus); `type_text` to type; `minibuffer` to answer/select/cancel an open prompt; `file_open`, `buffer_edit`, `buffer_save`, `buffer_kill` for files. Every tool result ends with events since your last call (windows shown/hidden, errors, messages, prompts, media). Read them: they are what popped up.
 Learn on the fly: `apropos` finds commands (e.g. ^jellyfin-, ^emms-, ^gnus-, ^embr-, ^eww); `describe` is C-h f / C-h v / C-h k / C-h m; `info` reads manuals; `find_source` shows code. Look things up instead of guessing.

@@ -194,8 +194,8 @@ Stale files are deleted on the way."
 ;;; This instance
 
 (defun emacs-os-mcp-registry-front-p ()
-  "Return non-nil if this instance is the front door."
-  (process-live-p emacs-os-mcp-registry--door-proc))
+  "Return t if this instance is the front door."
+  (and (process-live-p emacs-os-mcp-registry--door-proc) t))
 
 (defun emacs-os-mcp-registry--project (dir)
   "Return the abbreviated project root of DIR, or nil; cached per DIR."
