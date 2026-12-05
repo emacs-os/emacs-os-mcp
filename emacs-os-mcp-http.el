@@ -43,7 +43,10 @@
 (require 'subr-x)
 (require 'emacs-os-mcp-protocol)
 
-(defvar emacs-os-mcp-http--server nil "The listening network process.")
+(defvar emacs-os-mcp-http--servers nil
+  "The listening network processes, oldest first.
+Every instance has its own port; the front door also listens on the
+shared front-door port (see emacs-os-mcp-registry.el).")
 (defvar emacs-os-mcp-http--queue nil "Pending (PROC ID . BODY) requests, oldest first.")
 (defvar emacs-os-mcp-http--running nil
   "Recursion depths at which requests are running, innermost first.
@@ -52,13 +55,14 @@ A request may start while another is blocked in a nested command loop
 can still answer that prompt.")
 (defvar emacs-os-mcp-http--scheduled nil "Non-nil while a run is scheduled.")
 (defvar emacs-os-mcp-http--token nil "The bearer token clients must send.")
-(defvar emacs-os-mcp-http--port nil "The port the server listens on.")
 
 (defconst emacs-os-mcp-http--max-head (* 64 1024) "Largest request head, in bytes.")
 (defconst emacs-os-mcp-http--max-body (* 16 1024 1024) "Largest request body, in bytes.")
 (defconst emacs-os-mcp-http--max-connections 32 "Most client connections at once.")
 (defconst emacs-os-mcp-http--request-timeout 10
   "Seconds a client has to send a complete request.")
+(defconst emacs-os-mcp-http--max-response (* 64 1024 1024)
+  "Largest response `emacs-os-mcp-http-post' accepts, in bytes.")
 
 ;;; Responses
 
@@ -375,13 +379,18 @@ needed, `malformed' or `too-large' when the request must be refused."
 
 ;;; Server lifecycle
 
+(defun emacs-os-mcp-http--client-p (proc)
+  "Return non-nil if PROC is a client connection to one of our listeners."
+  (and (eq (process-type proc) 'network)
+       (process-get proc :emacs-os-mcp-client)))
+
 (defun emacs-os-mcp-http--accept (_server client _message)
   "Set up a newly accepted CLIENT connection."
   (when (processp client)
     (set-process-query-on-exit-flag client nil)
-    (if (> (cl-count-if (lambda (p) (and (eq (process-type p) 'network)
-                                         (process-live-p p)
-                                         (string-prefix-p "emacs-os-mcp <" (process-name p))))
+    (process-put client :emacs-os-mcp-client t)
+    (if (> (cl-count-if (lambda (p) (and (emacs-os-mcp-http--client-p p)
+                                         (process-live-p p)))
                         (process-list))
            emacs-os-mcp-http--max-connections)
         (delete-process client)
@@ -398,40 +407,129 @@ needed, `malformed' or `too-large' when the request must be refused."
     (process-put proc :data nil)
     (process-put proc :parts nil)))
 
+(defun emacs-os-mcp-http-listen (port)
+  "Also listen on 127.0.0.1:PORT (0 picks a free port).
+Return the listening process; `process-contact' with :service gives
+the port.  Signal `file-error' if the port is taken."
+  (let ((proc (make-network-process
+               :name "emacs-os-mcp"
+               :server t
+               :host "127.0.0.1"
+               :service port
+               :family 'ipv4
+               :coding 'binary
+               :noquery t
+               :filter #'emacs-os-mcp-http--filter
+               :sentinel #'emacs-os-mcp-http--sentinel
+               :log #'emacs-os-mcp-http--accept)))
+    (setq emacs-os-mcp-http--servers
+          (append emacs-os-mcp-http--servers (list proc)))
+    proc))
+
+(defun emacs-os-mcp-http-unlisten (proc)
+  "Stop the listener PROC; connections it accepted are left alone."
+  (setq emacs-os-mcp-http--servers (delq proc emacs-os-mcp-http--servers))
+  (when (process-live-p proc) (delete-process proc)))
+
 (defun emacs-os-mcp-http-start (port token)
-  "Listen on 127.0.0.1:PORT, requiring bearer TOKEN.  Return the port."
+  "Listen on 127.0.0.1:PORT only, requiring bearer TOKEN.
+PORT 0 picks a free port.  Return the port."
   (emacs-os-mcp-http-stop)
-  (setq emacs-os-mcp-http--token token
-        emacs-os-mcp-http--server
-        (make-network-process
-         :name "emacs-os-mcp"
-         :server t
-         :host "127.0.0.1"
-         :service port
-         :family 'ipv4
-         :coding 'binary
-         :noquery t
-         :filter #'emacs-os-mcp-http--filter
-         :sentinel #'emacs-os-mcp-http--sentinel
-         :log #'emacs-os-mcp-http--accept)
-        emacs-os-mcp-http--port
-        (process-contact emacs-os-mcp-http--server :service)))
+  (setq emacs-os-mcp-http--token token)
+  (process-contact (emacs-os-mcp-http-listen port) :service))
 
 (defun emacs-os-mcp-http-stop ()
-  "Stop listening and drop pending requests."
-  (when (process-live-p emacs-os-mcp-http--server)
-    (delete-process emacs-os-mcp-http--server))
+  "Stop every listener and drop pending requests."
+  (mapc #'emacs-os-mcp-http-unlisten emacs-os-mcp-http--servers)
   (dolist (p (process-list))
-    (when (and (eq (process-type p) 'network)
-               (string-prefix-p "emacs-os-mcp <" (process-name p)))
+    (when (emacs-os-mcp-http--client-p p)
       (emacs-os-mcp-http--close p)))
-  (setq emacs-os-mcp-http--server nil
+  (setq emacs-os-mcp-http--servers nil
         emacs-os-mcp-http--queue nil
         emacs-os-mcp-http--scheduled nil))
 
 (defun emacs-os-mcp-http-running-p ()
   "Return non-nil if the server is listening."
-  (process-live-p emacs-os-mcp-http--server))
+  (cl-some #'process-live-p emacs-os-mcp-http--servers))
+
+;;; Client: forwarding a request to another instance
+
+(defun emacs-os-mcp-http--parse-response (data)
+  "Parse the complete HTTP response DATA into (STATUS . BODY), or nil."
+  (when-let* ((head-end (string-search "\r\n\r\n" data))
+              (head (substring data 0 head-end))
+              ((string-match "\\`HTTP/1\\.[01] \\([0-9]\\{3\\}\\)" head)))
+    (let ((status (string-to-number (match-string 1 head)))
+          (body (substring data (+ head-end 4))))
+      (if (string-match "^[Cc]ontent-[Ll]ength:[ \t]*\\([0-9]+\\)" head)
+          (let ((len (string-to-number (match-string 1 head))))
+            (and (>= (length body) len) (cons status (substring body 0 len))))
+        (cons status body)))))
+
+(defun emacs-os-mcp-http-post (port token body callback &optional timeout)
+  "POST BODY (UTF-8 bytes) to http://127.0.0.1:PORT/mcp without blocking.
+Send bearer TOKEN.  Call CALLBACK once, from a sentinel or timer, with
+\(STATUS RESPONSE-BODY) on an answer, or (nil REASON) on failure:
+REASON is `refused' when nothing listens on PORT, `timeout' after
+TIMEOUT seconds (default 57), or a string."
+  (let* ((done nil) (proc nil) (timer nil)
+         (finish
+          (lambda (status data)
+            (unless done
+              (setq done t)
+              (when timer (cancel-timer timer))
+              (when (processp proc)
+                (process-put proc :parts nil)
+                (when (process-live-p proc) (delete-process proc)))
+              (let ((debug-on-error nil))
+                (condition-case err
+                    (funcall callback status data)
+                  (error (message "emacs-os-mcp: forward callback failed: %s"
+                                  (error-message-string err))))))))
+         (request
+          (concat (format "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" port)
+                  (format "Authorization: Bearer %s\r\n" token)
+                  "Content-Type: application/json\r\n"
+                  "Accept: application/json, text/event-stream\r\n"
+                  (format "Content-Length: %d\r\n" (string-bytes body))
+                  "Connection: close\r\n\r\n"
+                  body)))
+    (condition-case err
+        (setq proc
+              (make-network-process
+               :name "emacs-os-mcp-forward"
+               :host "127.0.0.1" :service port :family 'ipv4
+               :coding 'binary :nowait t :noquery t
+               :filter
+               (lambda (p chunk)
+                 (process-put p :parts (cons chunk (process-get p :parts)))
+                 (when (> (cl-incf (process-get p :len) (length chunk))
+                          emacs-os-mcp-http--max-response)
+                   (funcall finish nil "Response too large")))
+               :sentinel
+               (lambda (p event)
+                 (cond
+                  ((string-prefix-p "open" event)
+                   ;; No EOF after the request: the server would take a
+                   ;; half-close for a client that hung up.
+                   (condition-case nil (process-send-string p request) (error nil)))
+                  ((eq (process-status p) 'failed) (funcall finish nil 'refused))
+                  ((not (process-live-p p))
+                   (let ((parsed (emacs-os-mcp-http--parse-response
+                                  (apply #'concat (reverse (process-get p :parts))))))
+                     (if parsed
+                         (funcall finish (car parsed) (cdr parsed))
+                       (funcall finish nil (format "Connection closed without a \
+complete answer (%s)" (string-trim event))))))))))
+      (error (funcall finish nil (if (string-match-p "refused" (error-message-string err))
+                                     'refused
+                                   (error-message-string err)))))
+    (when (processp proc)
+      (process-put proc :len 0)
+      (unless done
+        (setq timer (run-at-time (or timeout 57) nil
+                                 (lambda () (funcall finish nil 'timeout))))))
+    proc))
 
 (provide 'emacs-os-mcp-http)
 ;;; emacs-os-mcp-http.el ends here
