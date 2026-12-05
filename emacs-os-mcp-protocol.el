@@ -67,7 +67,6 @@
 ;;; Code:
 
 (require 'cl-lib)
-(require 'json)
 (require 'subr-x)
 (require 'help-fns)
 
@@ -118,9 +117,44 @@ same shape.  emacs-os-mcp uses it to append the live event journal.")
 
 ;;; JSON helpers
 
+;; The native JSON functions (always built in since Emacs 30): objects
+;; are alists with symbol keys (or hash tables), arrays are vectors, nil
+;; is null and `:json-false' is false.  A list is never an array.
+
+(defun emacs-os-mcp-protocol-parse (string)
+  "Parse the JSON in STRING (UTF-8 bytes or text) into Lisp.
+Objects become alists with symbol keys, arrays vectors, null and {}
+nil, false `:json-false' and true t."
+  (json-parse-string string :object-type 'alist :array-type 'array
+                     :null-object nil :false-object :json-false))
+
+(defun emacs-os-mcp-protocol--clean (object)
+  "Return OBJECT with every string turned into valid Unicode.
+Raw bytes and lone surrogates become U+FFFD."
+  (cond ((stringp object)
+         (concat (mapcar (lambda (c)
+                           (if (or (>= c #x110000) (<= #xD800 c #xDFFF)) #xFFFD c))
+                         (if (multibyte-string-p object)
+                             object
+                           (string-to-multibyte object)))))
+        ((vectorp object) (vconcat (mapcar #'emacs-os-mcp-protocol--clean object)))
+        ((consp object)
+         (mapcar (lambda (cell)
+                   (if (consp cell)
+                       (cons (car cell) (emacs-os-mcp-protocol--clean (cdr cell)))
+                     cell))
+                 object))
+        (t object)))
+
 (defun emacs-os-mcp-protocol--encode (object)
-  "Encode OBJECT as a JSON string of UTF-8 bytes."
-  (encode-coding-string (json-encode object) 'utf-8 t))
+  "Encode OBJECT as a JSON string of UTF-8 bytes.
+Strings that are not valid Unicode, such as text read from a binary
+file, are cleaned with `emacs-os-mcp-protocol--clean' and retried."
+  (condition-case nil
+      (json-serialize object :null-object nil :false-object :json-false)
+    (wrong-type-argument
+     (json-serialize (emacs-os-mcp-protocol--clean object)
+                     :null-object nil :false-object :json-false))))
 
 (defun emacs-os-mcp-protocol--response (id result)
   "Return a JSON-RPC response for ID with RESULT."
@@ -294,7 +328,10 @@ ARGLIST must be described."
         (unless (and (consp schema) (proper-list-p schema)
                      (cl-every #'consp schema))
           (error "Schema for '%s' must be a non-empty alist" name))
-        (json-encode schema)
+        (condition-case nil
+            (ignore (json-serialize schema :null-object nil :false-object :json-false))
+          (error (error "Schema for '%s' cannot be encoded as JSON \
+(use symbol keys and vectors for arrays): %S" name schema)))
         (when (emacs-os-mcp-protocol--schema-field schema "description")
           (error "Schema for '%s' must not set description" name))
         (when-let* ((type (emacs-os-mcp-protocol--schema-field schema "type")))
@@ -322,7 +359,7 @@ the default string type."
                   (description (cdr (assoc name descriptions))))
               (when description
                 (setq schema (cons `(description . ,description) schema)))
-              (push (cons name schema) properties)
+              (push (cons (intern name) schema) properties)
               (unless seen-optional (push name required))))))
       (if properties
           `((type . "object")
@@ -540,13 +577,7 @@ ALIVE-P, if given, returns nil once the client has gone away."
                    (funcall respond json)))
         request reply)
     (condition-case err
-        (setq request (let ((json-object-type 'alist)
-                            (json-array-type 'vector)
-                            (json-key-type 'symbol))
-                        (json-read-from-string
-                         (if (multibyte-string-p json-bytes)
-                             json-bytes
-                           (decode-coding-string json-bytes 'utf-8 t)))))
+        (setq request (emacs-os-mcp-protocol-parse json-bytes))
       (error (setq reply (emacs-os-mcp-protocol--error
                           nil emacs-os-mcp-protocol-error-parse
                           (format "Parse error: %s" (error-message-string err))))))

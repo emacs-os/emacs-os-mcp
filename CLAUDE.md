@@ -46,7 +46,7 @@ MCP client (claude / opencode)  ──HTTP POST /mcp──▶  emacs-os-mcp-http
   - Tool failures, including arguments that fail the schema, come back as results with `isError: true`. JSON-RPC errors are only for unknown tools and malformed requests.
   - It does not bind `debug-on-error`: a plain `condition-case` already keeps the debugger out, and binding it would swallow an agent's `(setq debug-on-error ...)`.
   - Deferred results go through `emacs-os-mcp-protocol-defer`.
-  - It uses `json.el` for encoding, so use `:json-false` for false and vectors for arrays.
+  - JSON goes through the native `json-parse-string` and `json-serialize`, never `json.el`. Build objects as alists with symbol keys (or a hash table for `{}`), arrays as vectors, nil for null and `:json-false` for false. A list is never an array. Invalid Unicode in strings is replaced with U+FFFD, not an error.
 - **emacs-os-mcp-events.el** is the event journal: window and frame changes, `command-error-function`, `set-message-functions`, minibuffer open and close, and EMMS. `emacs-os-mcp--append-events` adds the new events to every tool result.
 - **emacs-os-mcp-tools.el** holds the tools and `emacs-os-mcp-tools-register`.
 

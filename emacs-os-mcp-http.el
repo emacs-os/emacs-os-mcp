@@ -291,8 +291,7 @@ needed, `malformed' or `too-large' when the request must be refused."
 (defun emacs-os-mcp-http--request-id (body)
   "Return the JSON-RPC id and method in BODY as (ID . METHOD), cheaply."
   (ignore-errors
-    (let* ((json-object-type 'alist) (json-key-type 'symbol)
-           (msg (json-read-from-string (decode-coding-string body 'utf-8 t))))
+    (let ((msg (emacs-os-mcp-protocol-parse body)))
       (cons (alist-get 'id msg) (alist-get 'method msg)))))
 
 (defun emacs-os-mcp-http--enqueue (proc body)
@@ -303,11 +302,9 @@ needed, `malformed' or `too-large' when the request must be refused."
   (let ((info (emacs-os-mcp-http--request-id body)))
     (if (equal (cdr info) "notifications/cancelled")
         (let ((target (ignore-errors
-                        (let ((json-object-type 'alist) (json-key-type 'symbol))
-                          (alist-get 'requestId
-                                     (alist-get 'params
-                                                (json-read-from-string
-                                                 (decode-coding-string body 'utf-8 t))))))))
+                        (alist-get 'requestId
+                                   (alist-get 'params
+                                              (emacs-os-mcp-protocol-parse body))))))
           (setq emacs-os-mcp-http--queue
                 (cl-remove-if (lambda (item)
                                 (when (equal (nth 1 item) target)

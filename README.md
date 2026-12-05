@@ -30,6 +30,52 @@ a client set up for that port would send its token to whatever holds it.
 > user account.** There are no allowlists by design. Only connect agents
 > you trust.
 
+## Why another Emacs MCP server
+
+The other Emacs MCP servers give an agent functions to call: evaluate
+Lisp, read or edit the current buffer, find references, list
+diagnostics. That suits coding. It does not let the agent use Emacs the
+way you do. A command that opens a prompt, asks y/n, pops up a buffer or
+waits for a key leaves the agent stuck or blind.
+
+emacs-os-mcp is built around the user's own loop: act, look, react.
+
+- **It acts through the real command loop.** Commands, keys and answers
+  go in as input events, as if typed. Hooks, undo, `this-command`,
+  completion UIs, transient menus and `y-or-n-p` all behave as they do
+  for you.
+- **It sees the screen.** It sees the windows, the open prompt with its
+  candidates, the echo area, recursive edits, transient menus and what
+  is playing. It can take screenshots.
+- **It reacts to what happens.** Every result ends with the events since
+  the last one: windows opening or closing, errors, messages, prompts,
+  and media. `wait` blocks until something happens. It knows when a
+  command is reading keys itself and answers with keys, and `C-g` works.
+- **It learns from Emacs itself.** `describe`, `apropos`, `find_source`
+  and `info` let it work out a package it has never seen.
+- **It is general-purpose, not an IDE plugin.** Mail, music, the web
+  and your own commands are driven the same way as code.
+- **It has one dependency: Emacs.** It is pure Emacs Lisp with native
+  JSON, and needs no emacsclient, wrapper script, socat, Python or
+  Node.
+- **Any client connects by URL.** It speaks Streamable HTTP on
+  loopback, with a bearer token, and checks Origin and Host to stop DNS
+  rebinding. Claude Code and OpenCode connect by URL alone.
+
+Other projects, as of December 2026:
+
+| Project | Runs | Talks over | Focus |
+|---|---|---|---|
+| [claude-code-ide.el](https://github.com/manzaltu/claude-code-ide.el) | in Emacs | Claude Code's IDE protocol | Claude Code integration: open file and selection, ediff review of edits, diagnostics, xref, tree-sitter |
+| [mcp-emacs](https://github.com/gbastkowski/mcp-emacs) | in Emacs | HTTP (web-server package) | 40+ editing, xref, project and Org tools on the current buffer, plus `eval` |
+| [emacs-mcp-server](https://github.com/rhblind/emacs-mcp-server) | in Emacs | Unix socket, via socat or a wrapper | `eval-elisp`, diagnostics and Org tools, behind a function blocklist and permission prompts |
+| [mcp-server-lib.el](https://github.com/laurynas-biveinis/mcp-server-lib.el) with [elisp-dev-mcp](https://github.com/laurynas-biveinis/elisp-dev-mcp) and [org-mcp](https://github.com/laurynas-biveinis/org-mcp) | in Emacs | stdio through an emacsclient script | a library for writing MCP servers in Lisp; Elisp development and Org tools |
+| [thornjad](https://github.com/thornjad/emacs-mcp-server)'s and [vivekhaldar](https://github.com/vivekhaldar/emacs-mcp-server)'s emacs-mcp-server | outside Emacs (Python) | emacsclient | evaluating Lisp in a running Emacs |
+
+Pick one of those if you want an IDE bridge, Org tooling or guard
+rails. emacs-os-mcp has no allowlist, no ediff review and no Org tools.
+It is for handing the agent the keyboard.
+
 ## Install
 
 Emacs 30.1 or newer. Screenshots need a cairo build.
@@ -108,7 +154,7 @@ what you type into them is hidden from it.
 | File | Role |
 |---|---|
 | `emacs-os-mcp-http.el` | HTTP/1.1 on `make-network-process`. Origin, Host, path, method and token are checked as soon as the headers arrive, before any body is read. A missing or wrong token gets 401, an `Origin` header 403, GET and DELETE 405. Parsing is strict and bounded (header, body and connection limits, idle connections dropped), and the process filter never signals. Requests run one at a time from a timer, outside the process filter, so `C-g` works; every request gets exactly one reply. |
-| `emacs-os-mcp-protocol.el` | JSON-RPC: `initialize` (negotiates 2025-11-25, 2025-06-18 or 2025-03-26), `ping`, `tools/list` and `tools/call`. Tool input schemas come from each handler's `MCP Parameters:` docstring section. It is a hard fork of [mcp-server-lib.el](https://github.com/laurynas-biveinis/mcp-server-lib.el) by Laurynas Biveinis (GPLv3). |
+| `emacs-os-mcp-protocol.el` | JSON-RPC: `initialize` (negotiates 2025-11-25, 2025-06-18 or 2025-03-26), `ping`, `tools/list` and `tools/call`. Tool input schemas come from each handler's `MCP Parameters:` docstring section. JSON goes through Emacs's native `json-parse-string` and `json-serialize`. It is a hard fork of [mcp-server-lib.el](https://github.com/laurynas-biveinis/mcp-server-lib.el) by Laurynas Biveinis (GPLv3). |
 | `emacs-os-mcp-events.el` | The event journal. It watches window and frame changes, `command-error-function`, `set-message-functions`, minibuffer setup and exit, and EMMS. |
 | `emacs-os-mcp-tools.el` | The tools. Commands, answers and keys are queued as input events, and a private event bound in `global-map` runs closures inside the command loop. |
 
