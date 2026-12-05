@@ -43,7 +43,9 @@
 ;;   `ping', tool annotations and `_meta', deterministic tool order;
 ;; - JSON `false' arguments arrive as nil, arrays as lists; bad
 ;;   arguments are a result with isError, not a JSON-RPC error;
-;; - no metrics, no resources, no emacsclient stdio script, one server.
+;; - no metrics, no resources, no emacsclient stdio script;
+;; - an optional `emacs' argument on every tool, added here, which names
+;;   the Emacs instance to run the call in (`emacs-os-mcp-protocol-route-function').
 ;;
 ;; Writing a tool:
 ;;
@@ -111,6 +113,20 @@ same shape.  emacs-os-mcp uses it to append the live event journal.")
 
 (defvar emacs-os-mcp-protocol-log nil
   "When non-nil, log every JSON-RPC message to *emacs-os-mcp-log*.")
+
+(defvar emacs-os-mcp-protocol-route-function nil
+  "Function that routes tool calls to other Emacs instances, or nil.
+When non-nil, every tool gets an optional string argument `emacs'.  A
+tools/call that sets it calls this function with (NAME ID PARAMS
+RESPOND ALIVE-P), where PARAMS no longer hold `emacs'.  It returns nil
+to run the call here, or what `emacs-os-mcp-protocol-process' returns:
+a JSON response, or `deferred' after arranging for RESPOND to be called
+with the response bytes later.")
+
+(defconst emacs-os-mcp-protocol--route-schema
+  '((type . "string")
+    (description . "Name of the Emacs to run this in (see emacs_list); omit for the default Emacs"))
+  "Input schema of the `emacs' argument every tool gets when routing.")
 
 (defvar emacs-os-mcp-protocol--deferring nil
   "Inside a tool handler: the function that sends its eventual result.")
@@ -423,6 +439,23 @@ Registering an existing ID replaces it."
        ,@(when emacs-os-mcp-protocol-instructions
            `((instructions . ,emacs-os-mcp-protocol-instructions)))))))
 
+(defun emacs-os-mcp-protocol--routed-schema (schema)
+  "Return input SCHEMA with the `emacs' argument added when routing."
+  (if (not emacs-os-mcp-protocol-route-function)
+      schema
+    (let ((props (alist-get 'properties schema)))
+      (cons `(properties
+              . ,(append (and (consp props) props)
+                         `((emacs . ,emacs-os-mcp-protocol--route-schema))))
+            (assq-delete-all 'properties (copy-alist schema))))))
+
+(defun emacs-os-mcp-protocol-error-response (id message)
+  "Return a JSON-RPC response for ID with an isError result saying MESSAGE.
+The result filter is not applied."
+  (emacs-os-mcp-protocol--response
+   id `((content . [((type . "text") (text . ,message))])
+        (isError . t))))
+
 (defun emacs-os-mcp-protocol--tools-list (id)
   "Answer `tools/list' request ID."
   (emacs-os-mcp-protocol--response
@@ -436,7 +469,8 @@ Registering an existing ID replaces it."
                  ,@(when (plist-get tool :title)
                      `((title . ,(plist-get tool :title))))
                  (description . ,(plist-get tool :description))
-                 (inputSchema . ,(plist-get tool :schema))
+                 (inputSchema . ,(emacs-os-mcp-protocol--routed-schema
+                                  (plist-get tool :schema)))
                  ,@(when (plist-get tool :annotations)
                      `((annotations . ,(plist-get tool :annotations))))
                  ,@(when (plist-get tool :meta)
@@ -512,10 +546,31 @@ nothing (such as the event journal) is consumed for a dead client."
     (nreverse values)))
 
 (defun emacs-os-mcp-protocol--tools-call (id params respond alive-p)
-  "Run the tool named in PARAMS for request ID.
+  "Run the tool named in PARAMS for request ID, here or in another Emacs.
 Return the JSON response, or `deferred' after arranging for RESPOND to
 be called with it later.  ALIVE-P tells whether the client is still
-connected."
+connected.  The `emacs' argument is taken out of PARAMS here, before
+the tool sees its arguments; see `emacs-os-mcp-protocol-route-function'."
+  (let* ((args (alist-get 'arguments params))
+         (target (and emacs-os-mcp-protocol-route-function
+                      (consp args) (assq 'emacs args)
+                      (cdr (assq 'emacs args)))))
+    (when (and emacs-os-mcp-protocol-route-function (consp args) (assq 'emacs args))
+      (setq params (cons (cons 'arguments (assq-delete-all 'emacs (copy-alist args)))
+                         (assq-delete-all 'arguments (copy-alist params)))))
+    (cond
+     ((and target (not (stringp target)))
+      (emacs-os-mcp-protocol-error-response
+       id "The emacs argument must be an instance name (a string); see emacs_list"))
+     ((or (null target) (string-empty-p target))
+      (emacs-os-mcp-protocol--tools-call-here id params respond alive-p))
+     (t
+      (or (funcall emacs-os-mcp-protocol-route-function target id params respond alive-p)
+          (emacs-os-mcp-protocol--tools-call-here id params respond alive-p))))))
+
+(defun emacs-os-mcp-protocol--tools-call-here (id params respond alive-p)
+  "Run the tool named in PARAMS for request ID in this Emacs.
+See `emacs-os-mcp-protocol--tools-call' for RESPOND and ALIVE-P."
   (let* ((name (alist-get 'name params))
          (tool (and (stringp name) (gethash name emacs-os-mcp-protocol--tools))))
     (if (not tool)
