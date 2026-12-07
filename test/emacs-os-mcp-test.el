@@ -937,6 +937,67 @@ Return nil if it refused nothing."
         (refused "not a network" "browse" "--init-directory" init "--network" "host")
         (refused "not an option" "mail" "--init-directory" init "--frame" "wayland")))))
 
+(ert-deftest eomcp-launcher-on-macos-allows-only-what-is-named ()
+  "On macOS the sandbox's rules deny all but what the profile names.
+The launcher is told it is on Darwin, so it only checks and prints:
+the command line, then the Seatbelt rules.  What it cannot hold there
+as bwrap does on Linux (an open network, an overlay) is refused."
+  (eomcp-test--with-launcher (home)
+    (let* ((process-environment (cons "EMACS_OS_MCP_PROFILE_PLATFORM=Darwin"
+                                      process-environment))
+           (init (expand-file-name ".emacs.d/profiles/mail" home))
+           (store (expand-file-name "store" home))
+           (outbox (expand-file-name "outbox" home))
+           (dir (expand-file-name "emacs-os-mcp-profiles/mail/" (getenv "XDG_RUNTIME_DIR")))
+           (socket (expand-file-name "s/mcp.sock" dir))
+           (said (emacs-os-mcp-profile--run "start" "mail" "--init-directory" init
+                                            "--read-only" store "~/Mail"
+                                            "--writable" outbox "~/outbox"))
+           (line (car (split-string said "\n")))
+           (rules (substring said (1+ (length line))))
+           (block (lambda (head)
+                    (let ((start (string-search head rules)))
+                      (should start)
+                      (substring rules start (string-search "\n\n" rules start))))))
+      ;; Its environment is only what is given, its home its own.
+      (should (string-prefix-p (concat "env -i HOME=" dir "home ") line))
+      (should (string-search (concat "/usr/bin/sandbox-exec -f " dir "seatbelt.sb ") line))
+      (should (string-search (concat "EMACS_OS_MCP_SOLO_SOCKET=" socket " ") line))
+      ;; Nothing ran: the profile's directory was not even made.
+      (should-not (file-exists-p dir))
+      ;; Everything is denied, and nothing is allowed wholesale.
+      (should (string-prefix-p "(version 1)\n(deny default)\n" rules))
+      (should-not (string-match-p "(allow default\\|(allow file-read\\*)\\|(allow network\\*\\|network-outbound\\|(remote " rules))
+      ;; The store is read only; the outbox and its own home are writable.
+      (let ((writable (funcall block "(allow file-read* file-write*")))
+        (should (string-search (format "(subpath %S)" outbox) writable))
+        (should (string-search (format "(subpath %S)" (concat dir "home")) writable))
+        (should (string-search (format "(literal %S)" socket) writable))
+        (should-not (string-search store writable)))
+      (should (string-search (format "(subpath %S)" store) rules))
+      ;; The home holding them, and the runtime directory, are never
+      ;; granted, only looked through.
+      (should-not (string-search (format "(subpath %S)" (directory-file-name home)) rules))
+      (should-not (string-search (format "(subpath %S)" (getenv "XDG_RUNTIME_DIR")) rules))
+      (should (string-search (format "(literal %S)" (directory-file-name home))
+                             (funcall block "(allow file-read-metadata")))
+      ;; Its one socket to serve on; itself and no other process.
+      (should (string-search (format "(allow network-bind network-inbound\n  (local unix-socket (path-literal %S)))" socket)
+                             rules))
+      (should (string-search "(allow process-info* (target self))" rules))
+      (should (string-search "(allow signal (target self))" rules))
+      (should-not (string-match-p "kern\\.proc\\|\"com\\.apple\\.pasteboard\\|\"com\\.apple\\.windowserver"
+                                  rules))
+      ;; What Seatbelt cannot hold is refused.
+      (cl-flet ((refused (regexp &rest arguments)
+                  (let ((said (apply #'eomcp-test--refusal "start" "web" "--init-directory" init
+                                     arguments)))
+                    (should (stringp said))
+                    (should (string-match-p regexp said)))))
+        (refused "open network is not offered on macOS" "--network" "open")
+        (refused "overlay is not offered on macOS" "--read-only" store "~/Mail"
+                 "--overlay" "~/Mail")))))
+
 (ert-deftest eomcp-launcher-setting-becomes-the-arguments ()
   "An entry of `emacs-os-mcp-profiles' reaches the launcher whole."
   (let ((emacs-os-mcp-profiles
@@ -952,6 +1013,19 @@ Return nil if it refused nothing."
                            (emacs-os-mcp-profile--arguments "mail")))
                    '("--mixed")))
     (should-error (emacs-os-mcp-profile--arguments "browse") :type 'user-error)))
+
+(ert-deftest eomcp-launcher-is-shown-in-a-window-running-only-it ()
+  "A profile's window runs the launcher's show command and nothing else.
+On macOS that is a Terminal window whose shell is replaced by it."
+  (let ((emacs-os-mcp-profile--script "/opt/a b/emacs-os-mcp-profile"))
+    (let ((emacs-os-mcp-profile-terminal '("konsole" "-e")))
+      (should (equal (emacs-os-mcp-profile--terminal-command "mail")
+                     '("konsole" "-e" "/opt/a b/emacs-os-mcp-profile" "show" "mail"))))
+    (let ((emacs-os-mcp-profile-terminal 'terminal-app))
+      (should (equal (emacs-os-mcp-profile--terminal-command "mail")
+                     '("osascript" "-e"
+                       "tell application \"Terminal\" to do script \"exec /opt/a\\\\ b/emacs-os-mcp-profile show mail\""
+                       "-e" "tell application \"Terminal\" to activate"))))))
 
 (ert-deftest eomcp-launcher-is-found-from-a-package-build ()
   "Loaded from a build directory of links, the launcher is the checkout's.

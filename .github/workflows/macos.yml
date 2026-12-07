@@ -1,0 +1,20 @@
+# The macOS backend of the profile launcher (Seatbelt), proven on a real
+# Mac: the rules are written on Linux, where they can only be read.
+name: macOS sandbox
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  seatbelt:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Emacs and tmux
+        run: brew install emacs tmux
+      - name: Byte-compile
+        run: make bytecompile
+      - name: A sandboxed Emacs on a real Mac
+        run: python3 test/macos-profile-check.py

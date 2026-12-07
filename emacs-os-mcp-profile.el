@@ -82,11 +82,15 @@ a secret place, data under a dot directory or /tmp) and creates no
 directory for you."
   :type '(alist :key-type string :value-type plist))
 
-(defcustom emacs-os-mcp-profile-terminal '("konsole" "-e")
+(defcustom emacs-os-mcp-profile-terminal
+  (if (eq system-type 'darwin) 'terminal-app '("konsole" "-e"))
   "The terminal program a profile is shown in, and its arguments.
 The launcher's show command and the profile's name are added at the
-end.  It must be a terminal window of its own, not one inside Emacs."
-  :type '(repeat string))
+end.  It must be a terminal window of its own, not one inside Emacs.
+The symbol `terminal-app' (the default on macOS) opens a window of
+macOS's Terminal that runs the show command alone, through osascript."
+  :type '(choice (const :tag "macOS Terminal" terminal-app)
+                 (repeat string)))
 
 (defcustom emacs-os-mcp-profile-mixed nil
   "Non-nil lets a profile holding data run beside one with the network.
@@ -165,6 +169,23 @@ service of your own."
       (message "Copied: %s" command))
     command))
 
+(defun emacs-os-mcp-profile--terminal-command (name)
+  "Return the program and arguments that show the profile NAME."
+  (let ((show (list emacs-os-mcp-profile--script "show" name)))
+    (if (eq emacs-os-mcp-profile-terminal 'terminal-app)
+        (cl-flet ((applescript (text)
+                    (concat "\"" (replace-regexp-in-string
+                                  "[\\\"]" (lambda (c) (concat "\\" c)) text t t)
+                            "\"")))
+          ;; exec: the window's shell becomes the show command, so nothing
+          ;; is left behind it when the window closes.
+          (list "osascript"
+                "-e" (concat "tell application \"Terminal\" to do script "
+                             (applescript
+                              (concat "exec " (mapconcat #'shell-quote-argument show " "))))
+                "-e" "tell application \"Terminal\" to activate"))
+      (append emacs-os-mcp-profile-terminal show))))
+
 ;;;###autoload
 (defun emacs-os-mcp-profile-show (name)
   "Open a terminal window on the sandboxed Emacs of profile NAME.
@@ -175,9 +196,8 @@ this Emacs.  Closing it leaves the profile running."
         (process-environment (cl-remove-if (lambda (v) (string-prefix-p "INSIDE_EMACS=" v))
                                            process-environment)))
     ;; Detached: the window outlives this command, and this Emacs.
-    (apply #'call-process (car emacs-os-mcp-profile-terminal) nil 0 nil
-           (append (cdr emacs-os-mcp-profile-terminal)
-                   (list emacs-os-mcp-profile--script "show" name))))
+    (let ((command (emacs-os-mcp-profile--terminal-command name)))
+      (apply #'call-process (car command) nil 0 nil (cdr command))))
   (message "Profile \"%s\" is shown in its own terminal window" name))
 
 ;;;###autoload
