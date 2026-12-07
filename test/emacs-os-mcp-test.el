@@ -860,6 +860,19 @@ environment, so it never sees your own.  All is cleaned up."
                          "kill-server"))
          (delete-directory ,tmp t)))))
 
+(defun eomcp-test--press-c-g (name)
+  "Press C-g twice at the terminal of the launcher's profile NAME.
+On a terminal Emacs makes C-g the interrupt character, so the kernel
+sends SIGINT to every process of the pane's foreground group: the
+launcher's own supervisor too, not Emacs alone."
+  (let ((default-directory "/"))
+    (dotimes (_ 2)
+      (should (eql 0 (call-process "tmux" nil nil nil "-S"
+                                   (expand-file-name "emacs-os-mcp-profiles/tmux.sock"
+                                                     (getenv "XDG_RUNTIME_DIR"))
+                                   "send-keys" "-t" (concat "=" name ":") "C-g")))
+      (sleep-for 0.5))))
+
 (defun eomcp-test--refusal (&rest arguments)
   "Run the launcher with ARGUMENTS and --dry-run; return what it refused.
 Return nil if it refused nothing."
@@ -989,7 +1002,11 @@ Its descriptor has exactly the agreed keys and goes when it stops."
         (should (string-prefix-p "(nil nil t)"
                                  (inside "(list emacs-os-mcp-registry--name (file-exists-p emacs-os-mcp-token-file) (string-prefix-p \"Made-up mail Emacs.\" emacs-os-mcp-protocol-instructions))")))
         (should (string-prefix-p (format "(%d t)" (user-real-uid))
-                                 (inside "(list (user-real-uid) (equal (file-name-directory user-init-file) user-emacs-directory))"))))
+                                 (inside "(list (user-real-uid) (equal (file-name-directory user-init-file) user-emacs-directory))")))
+        ;; C-g at its terminal is Emacs's, and never ends the sandbox.
+        (eomcp-test--press-c-g "mail")
+        (should (string-prefix-p "3" (inside "(+ 1 2)")))
+        (should (file-exists-p descriptor)))
       ;; What it is stays beside the descriptor; s/ holds the socket alone.
       (should (equal (with-temp-buffer
                        (insert-file-contents (expand-file-name "kind" dir))
@@ -1066,6 +1083,9 @@ Neither by 127.0.0.1 nor by the address of its own gateway."
             (should-not (eomcp-test--refusal "start" "mail" "--init-directory" init
                                              "--read-only" (expand-file-name "store" home) "~/Mail"
                                              "--mixed"))
+            ;; C-g at its terminal is Emacs's, also under pasta.
+            (eomcp-test--press-c-g "web")
+            (should (string-prefix-p "3" (inside "(+ 1 2)")))
             ;; Without blocking that Emacs: try both ways back, then look.
             (inside (format "(progn (setq eomcp-tried nil)
   (dolist (host '(\"127.0.0.1\" \"192.0.2.1\"))

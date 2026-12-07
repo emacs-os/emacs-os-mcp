@@ -436,6 +436,11 @@ do_supervise() {
     local name=$1 network=$2 uid=$3 init=$4; shift 4
     local dir=$base/$name socket=$base/$name/s/mcp.sock pid child i ok=0
     rm -f "$dir/why"
+    # Emacs on a terminal makes C-g the interrupt character, so each C-g
+    # sends SIGINT to this whole foreground group: to this shell too, which
+    # would end, and the sandbox with it (--die-with-parent).  C-g is
+    # Emacs's; this shell ignores it.  (Emacs sets its own handler.)
+    trap '' INT QUIT
     # A background job's input is /dev/null unless it is given another:
     # hand the sandbox this pane's terminal.
     exec 3<&0
