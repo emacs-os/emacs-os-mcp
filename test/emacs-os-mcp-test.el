@@ -922,10 +922,13 @@ Return nil if it refused nothing."
                      "--package" "/p2" "--network" "none"
                      "--read-only" "/store" "~/Mail/" "--writable" "/out" "~/outbox/"
                      "--overlay" "~/Mail/")))
+    (should (equal (last (let ((emacs-os-mcp-profile-mixed t))
+                           (emacs-os-mcp-profile--arguments "mail")))
+                   '("--mixed")))
     (should-error (emacs-os-mcp-profile--arguments "browse") :type 'user-error)))
 
 (ert-deftest eomcp-launcher-starts-one-profile-alone ()
-  "A started profile is alone: in its own network, solo, and one at a time.
+  "A started profile is alone: in its own network, solo, kept from the web.
 Its descriptor has exactly the agreed keys and goes when it stops."
   (skip-unless (and (executable-find "bwrap") (executable-find "tmux")
                     (executable-find "python3")
@@ -987,9 +990,21 @@ Its descriptor has exactly the agreed keys and goes when it stops."
                                  (inside "(list emacs-os-mcp-registry--name (file-exists-p emacs-os-mcp-token-file) (string-prefix-p \"Made-up mail Emacs.\" emacs-os-mcp-protocol-instructions))")))
         (should (string-prefix-p (format "(%d t)" (user-real-uid))
                                  (inside "(list (user-real-uid) (equal (file-name-directory user-init-file) user-emacs-directory))"))))
-      ;; One at a time, and not twice.
-      (should (string-match-p "one profile at a time"
-                              (eomcp-test--refusal "start" "other" "--init-directory" init)))
+      ;; What it is stays beside the descriptor; s/ holds the socket alone.
+      (should (equal (with-temp-buffer
+                       (insert-file-contents (expand-file-name "kind" dir))
+                       (buffer-string))
+                     "none yes\n"))
+      (should (equal (directory-files (expand-file-name "s" dir) nil "\\`[^.]")
+                     '("mcp.sock")))
+      ;; Others may run beside it, but not one with the web beside its data,
+      ;; unless the owner allows the pair.  And not itself twice.
+      (should-not (eomcp-test--refusal "start" "other" "--init-directory" init))
+      (should (string-match-p "\"mail\" is up holding data of yours.*--mixed"
+                              (eomcp-test--refusal "start" "web" "--init-directory" init
+                                                   "--network" "open")))
+      (should-not (eomcp-test--refusal "start" "web" "--init-directory" init
+                                       "--network" "open" "--mixed"))
       (should (string-match-p "already up"
                               (eomcp-test--refusal "start" "mail" "--init-directory" init)))
       ;; Stopped: no descriptor, no socket, and the other may start.
@@ -1041,6 +1056,16 @@ Neither by 127.0.0.1 nor by the address of its own gateway."
             (should (string-prefix-p
                      (format "(%d t t)" (user-real-uid))
                      (inside "(list (user-real-uid) (string-prefix-p \"Made-up web Emacs.\" emacs-os-mcp-protocol-instructions) (equal (file-name-directory user-init-file) user-emacs-directory))")))
+            ;; Beside it: another without data, yes; one with data, only
+            ;; when the owner allows the pair.
+            (should-not (eomcp-test--refusal "start" "plain" "--init-directory" init))
+            (should (string-match-p
+                     "\"web\" is up with an open network, and \"mail\" holds data.*--mixed"
+                     (eomcp-test--refusal "start" "mail" "--init-directory" init
+                                          "--read-only" (expand-file-name "store" home) "~/Mail")))
+            (should-not (eomcp-test--refusal "start" "mail" "--init-directory" init
+                                             "--read-only" (expand-file-name "store" home) "~/Mail"
+                                             "--mixed"))
             ;; Without blocking that Emacs: try both ways back, then look.
             (inside (format "(progn (setq eomcp-tried nil)
   (dolist (host '(\"127.0.0.1\" \"192.0.2.1\"))

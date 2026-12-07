@@ -27,8 +27,16 @@
 #   --writable HOST INSIDE   bind HOST writable at INSIDE (under the home)
 #   --overlay INSIDE         a throwaway writable layer over a read-only
 #                            bind at INSIDE
+#   --mixed                  let this profile run while another is up even
+#                            when one of the two holds data (a bind) and
+#                            the other has an open network
 #   --dry-run                check everything, print the sandbox's command
 #                            line, start nothing
+#
+# Several profiles may be up at once.  Refused unless --mixed: a profile
+# that holds data beside one with an open network, either way round.  Two
+# sandboxed Emacsen on one machine can signal each other, and that pair
+# would join what is yours to the web.
 #
 # Every value comes as an argument; this script reads no setting.  It
 # refuses, with a sentence that names the value, whatever would break the
@@ -51,7 +59,7 @@ LANDLOCK_NEEDED=9
 
 refuse() { printf 'emacs-os-mcp-profile: refused: %s\n' "$*" >&2; exit 3; }
 fail()   { printf 'emacs-os-mcp-profile: %s\n' "$*" >&2; exit 1; }
-usage()  { sed -n '9,29p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage()  { sed -n '10,39p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 [ $# -ge 1 ] || usage
 action=$1; shift
@@ -230,7 +238,7 @@ inside_place() {
 do_start() {
     local name=$1; shift
     check_name "$name"
-    local init='' network=none dry=0
+    local init='' network=none dry=0 mixed=0
     local -a packages=() ro_host=() ro_in=() rw_host=() rw_in=() overlays=()
     while [ $# -gt 0 ]; do
         case $1 in
@@ -240,6 +248,7 @@ do_start() {
             --read-only) [ $# -ge 3 ] || usage; ro_host+=("$2"); ro_in+=("$3"); shift 3 ;;
             --writable)  [ $# -ge 3 ] || usage; rw_host+=("$2"); rw_in+=("$3"); shift 3 ;;
             --overlay)   [ $# -ge 2 ] || usage; overlays+=("$2"); shift 2 ;;
+            --mixed)     mixed=1; shift ;;
             --dry-run)   dry=1; shift ;;
             *) refuse "\"$1\" is not an option of start" ;;
         esac
@@ -296,13 +305,27 @@ do_start() {
     # ---- refuse: the socket's name, and company
     local dir=$base/$name socket=$base/$name/s/mcp.sock n
     [ ${#socket} -le 100 ] || refuse "the socket's name $socket is ${#socket} bytes, over 100"
+    local holds=no other_network other_holds
+    [ $(( ${#ro_host[@]} + ${#rw_host[@]} )) -eq 0 ] || holds=yes
     for p in "$base"/*/; do
         [ -d "$p" ] || continue
         n=$(basename "$p")
-        if descriptor_live "$n"; then
-            [ "$n" != "$name" ] || refuse "the profile \"$name\" is already up"
-            refuse "the profile \"$n\" is up: one profile at a time (two sandboxed Emacsen running together can signal each other). Stop it first"
+        if [ "$n" = "$name" ]; then
+            ! descriptor_live "$n" || refuse "the profile \"$name\" is already up"
+            continue
         fi
+        # Up, or still starting (its tmux session is there before its
+        # descriptor), so two starts at once cannot both pass.
+        descriptor_live "$n" || tm has-session -t "=$n" 2>/dev/null || continue
+        [ "$mixed" = 0 ] || continue
+        # What it is, from the file its start wrote; none (a launcher
+        # before this one) counts as the worst of both.
+        other_network=open other_holds=yes
+        [ -f "$base/$n/kind" ] && read -r other_network other_holds <"$base/$n/kind"
+        [ "$holds" = no ] || [ "$other_network" != open ] \
+            || refuse "the profile \"$n\" is up with an open network, and \"$name\" holds data of yours: two sandboxed Emacsen on one machine can signal each other, and this pair would join your data to the web. Stop \"$n\" first, or allow the pair with --mixed (emacs-os-mcp-profile-mixed)"
+        [ "$network" != open ] || [ "$other_holds" = no ] \
+            || refuse "the profile \"$n\" is up holding data of yours, and \"$name\" has an open network: two sandboxed Emacsen on one machine can signal each other, and this pair would join your data to the web. Stop \"$n\" first, or allow the pair with --mixed (emacs-os-mcp-profile-mixed)"
     done
 
     # ---- the sandbox's command line
@@ -384,6 +407,8 @@ do_start() {
     rm -f "$dir/descriptor.json" "$dir/s/mcp.sock"
     printf '%s:x:%s:%s:%s:%s:/bin/sh\n' "$user" "$uid" "$gid" "$user" "$home" >"$dir/passwd"
     printf '%s:x:%s:\n' "$(id -gn)" "$gid" >"$dir/group"
+    # What this profile is, for the next start's check (never bound in).
+    printf '%s %s\n' "$network" "$holds" >"$dir/kind"
     if [ "$network" = open ]; then
         echo "nameserver 192.0.2.53" >"$dir/resolv.conf"
         echo "127.0.0.1 localhost" >"$dir/hosts"

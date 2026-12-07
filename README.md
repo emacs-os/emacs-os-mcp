@@ -342,8 +342,11 @@ names the value:
 - data kept under a dot directory of your home or under `/tmp`, where
   other sandboxed agents can read;
 - a bind whose place does not exist (it creates nothing for you);
-- a second profile while one is up: two sandboxed Emacsen running
-  together can signal each other;
+- a profile that holds data while one with a network is up, or the
+  other way round: two sandboxed Emacsen on one machine can signal each
+  other, so that pair could carry your data to the web. Any other
+  profiles run side by side. To allow the pair anyway, set
+  `emacs-os-mcp-profile-mixed` (the launcher's `--mixed`);
 - a kernel that lets a program type into its own terminal, or whose
   Landlock is too old to keep other sandboxed agents off a socket that
   asks for no token;

@@ -88,6 +88,15 @@ The launcher's show command and the profile's name are added at the
 end.  It must be a terminal window of its own, not one inside Emacs."
   :type '(repeat string))
 
+(defcustom emacs-os-mcp-profile-mixed nil
+  "Non-nil lets a profile holding data run beside one with the network.
+Several profiles may be up at once.  By default the launcher still
+refuses one pair: a profile with a bind of your data (mail) while a
+profile with an open network (browse) is up, either way round.  Two
+sandboxed Emacsen on one machine can signal each other, so that pair
+could carry your data to the web.  Set this to allow it anyway."
+  :type 'boolean)
+
 (defconst emacs-os-mcp-profile--script
   (expand-file-name "tools/emacs-os-mcp-profile"
                     (file-name-directory (or load-file-name buffer-file-name
@@ -117,7 +126,8 @@ end.  It must be a terminal window of its own, not one inside Emacs."
        (mapcan (lambda (bind) (list "--writable" (host (car bind)) (cdr bind)))
                (copy-sequence (plist-get plist :writable)))
        (mapcan (lambda (inside) (list "--overlay" inside))
-               (copy-sequence (plist-get plist :overlay)))))))
+               (copy-sequence (plist-get plist :overlay)))
+       (when emacs-os-mcp-profile-mixed (list "--mixed"))))))
 
 (defun emacs-os-mcp-profile--run (&rest arguments)
   "Run the launcher with ARGUMENTS; return its output, or signal its refusal."
