@@ -652,6 +652,7 @@ do_start() {
     done
     tm kill-session -t "=$name" 2>/dev/null
     [ -f "$dir/why" ] && fail "the profile \"$name\" did not come up: $(cat "$dir/why")"
+    [ -s "$dir/log" ] && fail "the profile \"$name\" did not come up: $(tail -n 3 "$dir/log")"
     fail "the profile \"$name\" did not come up (its Emacs ended, or its socket never answered)"
 }
 
@@ -663,6 +664,9 @@ do_supervise() {
     local name=$1 network=$2 uid=$3 init=$4; shift 4
     local dir=$base/$name socket=$base/$name/s/mcp.sock pid child i ok=0
     rm -f "$dir/why"
+    # This script's own errors go to a log beside the descriptor (never
+    # bound in); the sandbox's go to the pane, as before.
+    exec 4>&2 2>"$dir/log"
     # Emacs on a terminal makes C-g the interrupt character, so each C-g
     # sends SIGINT to this whole foreground group: to this shell too, which
     # would end, and the sandbox with it (--die-with-parent).  C-g is
@@ -678,7 +682,7 @@ do_supervise() {
     # A background job's input is /dev/null unless it is given another:
     # hand the sandbox this pane's terminal.
     exec 3<&0
-    "$@" <&3 3<&- &
+    "$@" <&3 2>&4 3<&- 4>&- &
     pid=$!
     exec 3<&-
     (

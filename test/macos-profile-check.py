@@ -82,6 +82,47 @@ def lisp(s):
     return json.dumps(s)  # a JSON string is a valid Emacs Lisp string here
 
 
+def diagnose(base, start):
+    """Run the sandbox's command by hand on a terminal and show what it says.
+
+    A profile that does not come up says why on its pane, which is gone by
+    then; this runs the same command line and rules on a pseudo-terminal
+    of its own for a few seconds, then shows the sandbox's denials."""
+    import pty
+    import re
+    r = launcher(*start, "--dry-run")
+    line, _, rules = r.stdout.partition("\n")
+    print("---- command\n" + line)
+    os.makedirs(os.path.join(base, "home", "tmp"), exist_ok=True)
+    os.makedirs(os.path.join(base, "s"), exist_ok=True)
+    pid, fd = pty.fork()
+    if pid == 0:
+        with open(os.path.join(base, "seatbelt.sb"), "w") as f:
+            f.write(rules.replace("@TTY@", os.ttyname(0)))
+        os.execvp("bash", ["bash", "-c", line])
+    out = b""
+    end = time.time() + 10
+    while time.time() < end:
+        try:
+            import select
+            if select.select([fd], [], [], 0.5)[0]:
+                out += os.read(fd, 65536)
+        except OSError:
+            break
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    text = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]", b"", out)
+    print("---- what it printed on its terminal\n"
+          + text.decode("utf-8", "replace")[-3000:])
+    print("---- the sandbox's denials")
+    subprocess.run(["log", "show", "--last", "2m", "--style", "compact",
+                    "--predicate", 'eventMessage CONTAINS "deny" AND '
+                    '(eventMessage CONTAINS "emacs" OR eventMessage CONTAINS "sandbox-exec" '
+                    'OR eventMessage CONTAINS "env(")'])
+
+
 def main():
     if sys.platform != "darwin":
         sys.exit("macos-profile-check: run this on macOS only")
@@ -122,12 +163,13 @@ def main():
     check("the profile starts and passes the outside check", r.returncode == 0,
           (r.stdout + r.stderr).strip())
     if r.returncode != 0:
-        for f in ("why", "seatbelt.sb"):
+        for f in ("why", "log", "seatbelt.sb"):
             p = os.path.join(base, f)
             if os.path.exists(p):
                 print(f"---- {f}\n" + open(p).read())
-        subprocess.run(["log", "show", "--last", "3m", "--style", "compact",
-                        "--predicate", 'sender == "Sandbox"'])
+        diagnose(base, ["start", "ci", "--init-directory", os.path.join(CI, "init"),
+                        "--read-only", os.path.join(CI, "store"), "~/Mail/",
+                        "--writable", os.path.join(CI, "outbox"), "~/outbox/"])
         sys.exit(1)
 
     try:
