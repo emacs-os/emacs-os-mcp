@@ -50,6 +50,7 @@
 (declare-function emms-playlist-current-selected-track "emms")
 (declare-function Info-goto-node "info")
 (declare-function Info-index "info")
+(declare-function x-export-frames "xfns.c" (&optional frames type))
 (defvar emms-player-playing-p)
 (defvar emms-player-paused-p)
 (defvar vertico--candidates)
