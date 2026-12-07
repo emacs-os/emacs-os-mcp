@@ -20,6 +20,7 @@
 ;;; Code:
 
 (require 'ert)
+(require 'bytecomp)
 (require 'cl-lib)
 (require 'emacs-os-mcp)
 (require 'emacs-os-mcp-profile)
