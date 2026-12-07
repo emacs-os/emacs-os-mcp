@@ -275,7 +275,10 @@ You describe your profiles in one setting:
 Each bind is *place on your machine* `.` *place inside*. The profile's
 init sets `emacs-os-mcp-profile-instructions`, the text that tells its
 agent what this Emacs is for; it must not start a server (the launcher
-does, after the init) and must not load anything personal.
+does, after the init) and must not load anything personal. The init
+directory is read-only inside, so an init that lets Emacs write
+anything (history, a package's state) points `user-emacs-directory` at
+a directory in the sandbox's home from its `early-init.el`.
 
 **What is inside.** An empty home in memory, at your home's own path. A
 private runtime directory holding only the socket's directory. `/usr`,
