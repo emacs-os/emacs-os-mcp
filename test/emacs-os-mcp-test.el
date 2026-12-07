@@ -953,6 +953,27 @@ Return nil if it refused nothing."
                    '("--mixed")))
     (should-error (emacs-os-mcp-profile--arguments "browse") :type 'user-error)))
 
+(ert-deftest eomcp-launcher-is-found-from-a-package-build ()
+  "Loaded from a build directory of links, the launcher is the checkout's.
+Elpaca builds a package as compiled files beside links to the sources,
+without tools/; the commands must still find the script."
+  (let* ((checkout (file-name-directory
+                    (file-truename (locate-library "emacs-os-mcp-profile.el" t))))
+         (build (make-temp-file "eomcp-build" t))
+         (saved emacs-os-mcp-profile--script))
+    (unwind-protect
+        (let ((link (expand-file-name "emacs-os-mcp-profile.el" build))
+              (byte-compile-warnings nil))
+          (make-symbolic-link (expand-file-name "emacs-os-mcp-profile.el" checkout)
+                              link)
+          (should (byte-compile-file link))
+          (load (concat (file-name-sans-extension link) ".elc") nil t t)
+          (should (equal emacs-os-mcp-profile--script
+                         (expand-file-name "tools/emacs-os-mcp-profile" checkout)))
+          (should (file-executable-p emacs-os-mcp-profile--script)))
+      (setq emacs-os-mcp-profile--script saved)
+      (delete-directory build t))))
+
 (ert-deftest eomcp-launcher-starts-one-profile-alone ()
   "A started profile is alone: in its own network, solo, kept from the web.
 Its descriptor has exactly the agreed keys and goes when it stops."

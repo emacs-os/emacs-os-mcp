@@ -98,10 +98,18 @@ could carry your data to the web.  Set this to allow it anyway."
   :type 'boolean)
 
 (defconst emacs-os-mcp-profile--script
-  (expand-file-name "tools/emacs-os-mcp-profile"
-                    (file-name-directory (or load-file-name buffer-file-name
-                                             default-directory)))
-  "The launcher script.")
+  (let* ((file (or load-file-name buffer-file-name))
+         (source (and file (concat (file-name-sans-extension file) ".el"))))
+    (expand-file-name "tools/emacs-os-mcp-profile"
+                      (file-name-directory
+                       (cond ((and source (file-exists-p source))
+                              (file-truename source))
+                             (file)
+                             (t default-directory)))))
+  "The launcher script.
+A package manager's build directory (Elpaca's, straight's) holds the
+compiled files and links to the sources, but not tools/, so the script
+is looked for beside the file the source's link leads to.")
 
 (defun emacs-os-mcp-profile--read (prompt)
   "Read the name of a profile in `emacs-os-mcp-profiles' with PROMPT."
