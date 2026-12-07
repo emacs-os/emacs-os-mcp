@@ -303,6 +303,15 @@ display, no D-Bus, no agent sockets.
   profile gets no data bind at all.
 
 **Two templates.** A template is these rules; the values are yours.
+Each has one sentence that says what it can reach, for any program that
+lists profiles to you:
+
+- *mail*: "Reads the mail fetched for it and writes drafts to an outbox;
+  no network; you review and send."
+- *browse*: "Browses the web with nothing of yours inside; cannot reach
+  this machine, your LAN or your tailnet; what you tell it can leave."
+
+In full:
 
 - *mail*: `:network none`; the mail store read-only (kept and indexed
   by a fetcher outside the sandbox); one writable directory, the
