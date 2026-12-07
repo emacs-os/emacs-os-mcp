@@ -78,22 +78,40 @@ Emacs 30.1 or newer. Screenshots need a cairo build.
 Without Elpaca, put the files on your `load-path`, `(require 'emacs-os-mcp)`
 and `(emacs-os-mcp-mode 1)`.
 
-The first start creates a random token in `~/.emacs.d/emacs-os-mcp-token`
-(mode 600). `M-x emacs-os-mcp-rotate-token` replaces it.
+The first start creates a random token in
+`$XDG_RUNTIME_DIR/emacs-os-mcp/token` (mode 600; for most people
+`/run/user/1000/emacs-os-mcp/token`). That directory is emptied when you
+log out, so every login gets a new token and no old copy of one is worth
+anything. Clients therefore read the file when they connect and keep no
+copy of it; the two setup commands below write their entries that way.
+Where there is no runtime directory (macOS, a bare ssh login) the token
+is kept in `emacs-os-mcp-token` in your Emacs directory instead.
+`emacs-os-mcp-token-file` names the file, and
+`M-x emacs-os-mcp-rotate-token` replaces the token.
+
+Coming from a version that kept the token in `~/.emacs.d`: nothing
+breaks on the day you update. The first start moves that token to the
+new place (and deletes the old file), so a client that holds a copy of
+it keeps working until the runtime directory is new, which is your next
+login, or your next boot if lingering is on. Set each client up again
+(below) before then; after it, a client still holding the old copy
+answers 401.
 
 ## Connect a client
 
 ### Claude Code
 
-`M-x emacs-os-mcp-claude-code-setup` copies this command:
+`M-x emacs-os-mcp-claude-code-setup` copies this command (one line):
 
 ```sh
-claude mcp add --scope user --transport http emacs http://127.0.0.1:8731/mcp \
-  --header "Authorization: Bearer $(cat /home/you/.emacs.d/emacs-os-mcp-token)"
+claude mcp remove --scope user emacs 2>/dev/null; claude mcp add-json --scope user emacs '{"type":"http","url":"http://127.0.0.1:8731/mcp","headersHelper":"echo \"{\\\"Authorization\\\": \\\"Bearer $(cat /run/user/1000/emacs-os-mcp/token)\\\"}\""}'
 ```
 
-The token path is the full path of `emacs-os-mcp-token-file`. Claude Code
-stores the token in its own config.
+The path is the full path of `emacs-os-mcp-token-file`. The entry holds
+no token: Claude Code runs the `headersHelper` command each time it
+connects, and again when the server answers 401, so a new token (a new
+login, a rotation) needs no new setup. The command first removes an
+entry of the same name, so it can be run again at any time.
 
 Tools show up as `mcp__emacs__state`, `mcp__emacs__run_command`, and so on.
 
@@ -108,9 +126,37 @@ Tools show up as `mcp__emacs__state`, `mcp__emacs__run_command`, and so on.
   "url": "http://127.0.0.1:8731/mcp",
   "oauth": false,
   "timeout": { "execution": 70000 },
-  "headers": { "Authorization": "Bearer {file:~/.emacs.d/emacs-os-mcp-token}" }
+  "headers": { "Authorization": "Bearer {file:/run/user/1000/emacs-os-mcp/token}" }
 }
 ```
+
+OpenCode reads the file itself when it starts, so this entry holds no
+token either.
+
+## Setup in steps, and one command that checks it
+
+For a person or an agent setting this up. Each step can be run as it is.
+
+1. Install the package (above) and start Emacs. `emacs-os-mcp-mode` is
+   on when `M-x emacs-os-mcp-status` names this Emacs and its port.
+2. In Emacs, `M-x emacs-os-mcp-claude-code-setup`. It copies one command
+   line and shows it in the echo area and in `*Messages*`.
+3. Run that command line in a shell. It removes an older entry of the
+   same name and adds the new one, through Claude Code's own
+   `claude mcp`. Nothing edits `~/.claude.json` by hand.
+4. For OpenCode, `M-x emacs-os-mcp-opencode-setup` and put what it copies
+   under `"mcp"` → `"servers"` in `~/.config/opencode/opencode.json`.
+5. Check it:
+
+   ```sh
+   tools/emacs-os-mcp-verify
+   ```
+
+   It prints one line each for the token, the server and Claude Code's
+   entry, `ok` or what is missing with the fix, and exits 0 only when
+   all three are ok. It tries the token and never prints it.
+6. Start a new Claude Code session (or `/mcp` in a running one). The
+   tools are `mcp__emacs__state` and so on.
 
 ## Several Emacsen
 
@@ -155,6 +201,197 @@ set up for that port would send their token to it.
 
 All Emacsen share the token file. After `M-x emacs-os-mcp-rotate-token`,
 restart `emacs-os-mcp-mode` in every Emacs.
+
+## An Emacs on its own: solo, on a unix socket
+
+Several Emacsen are one circle of trust: they share the token, any of
+them forwards calls to the others, and any of them takes the front door
+over. That is right for your own Emacsen and wrong for an Emacs you keep
+in a sandbox. Such an Emacs serves *solo*:
+
+```elisp
+(setq emacs-os-mcp-socket "/run/user/1000/emacs-os-mcp-profiles/mail/s/mcp.sock")
+(emacs-os-mcp-mode 1)
+```
+
+With `emacs-os-mcp-socket` set, the server listens on that unix socket
+and nowhere else. It opens no TCP port, makes and reads no token, writes
+no registry file, forwards nothing, and has no `emacs_list` tool and no
+`emacs` argument. So it cannot join your other Emacsen, be reached
+through them, or take their front door, even by a mistake in a setting.
+
+Who may connect is decided by the file system: the socket is mode 600
+in a directory that must be yours and mode 700 (it is made that way if
+it is missing, and refused if it is open to others). A socket left by an
+Emacs that died is replaced; one that a live process answers on, or a
+file that is not a socket, is left alone and the start fails. A socket's
+name can be at most 100 bytes long.
+
+On the socket the server speaks the same HTTP as on the port, without
+the token: one connection per JSON-RPC message, `POST /mcp` with a
+`Content-Length`, one answer (200 with a JSON body, or 202 with none
+for a notification), then the server closes. A client must not
+half-close the connection after sending (that reads as a client that
+hung up, and the request is dropped), and should send messages in
+parallel, one connection each: a call can take up to 55 seconds, and a
+cancellation or the answer to a prompt has to get in meanwhile. MCP
+clients speak HTTP over TCP or stdio, so a client needs a small stdio
+bridge that keeps these rules; `tools/mcp-test.py` is a reference for
+the wire:
+
+```sh
+python3 tools/mcp-test.py unix:/run/user/1000/emacs-os-mcp-profiles/mail/s/mcp.sock - call state
+```
+
+## Sandboxed Emacsen: profiles
+
+A *profile* is an Emacs in a sandbox, for an agent that must not have
+your account: one that reads your mail, or one that browses the web.
+It serves solo on a unix socket (above) and nothing of yours is in it
+but what you name. The sandbox is [bubblewrap](https://github.com/containers/bubblewrap);
+the launcher is `tools/emacs-os-mcp-profile`, and from Emacs:
+
+| Command | What it does |
+|---|---|
+| `M-x emacs-os-mcp-profile-start` | Start a profile and show it in a terminal window of its own. |
+| `M-x emacs-os-mcp-profile-show` | Open that window again. Closing it leaves the profile running. |
+| `M-x emacs-os-mcp-profile-stop` | Stop it. Its home was in memory only and is gone. |
+| `M-x emacs-os-mcp-profile-restart` | A clean one. Do this after anything that looked wrong. |
+| `M-x emacs-os-mcp-profile-status` | Which profiles are up. |
+| `M-x emacs-os-mcp-profile-command` | Copy the launcher's command line, for a terminal or a service. |
+
+You describe your profiles in one setting:
+
+```elisp
+(setq emacs-os-mcp-profiles
+      '(("mail"
+         :init-directory "~/.emacs.d/profiles/mail/"
+         :packages ()
+         :network none
+         :read-only (("~/sandbox/mail/" . "~/Mail/"))
+         :writable  (("~/sandbox/outbox/" . "~/outbox/")))))
+```
+
+Each bind is *place on your machine* `.` *place inside*. The profile's
+init sets `emacs-os-mcp-profile-instructions`, the text that tells its
+agent what this Emacs is for; it must not start a server (the launcher
+does, after the init) and must not load anything personal.
+
+**What is inside.** An empty home in memory, at your home's own path. A
+private runtime directory holding only the socket's directory. `/usr`,
+fonts and the time zone, read-only. This package, the init directory and
+the packages you named, read-only at their real places. Your data binds.
+An environment built from nothing: `HOME`, `PATH`, `LANG`, `TERM`,
+`XDG_RUNTIME_DIR`, `USER`, the profile's name and the socket's. No
+display, no D-Bus, no agent sockets.
+
+**Its network** is `none` or `open`, never this machine's.
+
+- `:network none`: an empty network namespace, nothing but its own
+  loopback. For a profile that holds something of yours.
+- `:network open`: the web, through [pasta](https://passt.top/) (the
+  `passt` package), in a network namespace of the profile's own. pasta
+  is held down so that nothing leads back to you: IPv4 only, an address
+  of a documentation network, the gateway not mapped to this machine,
+  no port forwarded in either direction (pasta's own default would
+  forward this machine's loopback ports into the namespace), and every
+  private, shared and local address range cut off by a route the
+  sandbox has no right to remove. Checked on the author's machine: a
+  page on the web loads; nothing on this machine's loopback answers, by
+  127.0.0.1 or by the gateway's address; the LAN's router, which
+  answers from outside the sandbox, does not answer inside it. Such a
+  profile gets no data bind at all.
+
+**Two templates.** A template is these rules; the values are yours.
+
+- *mail*: `:network none`; the mail store read-only (kept and indexed
+  by a fetcher outside the sandbox); one writable directory, the
+  outbox, where the agent leaves drafts as files; nothing else. You
+  read the drafts and send, outside the sandbox: that review is the
+  only guard on what leaves.
+- *browse*: `:network open`; no data bind (the launcher refuses one);
+  no package that remembers anything. It still leaks whatever you give
+  it: what you type to its agent goes where the agent's pages send it.
+
+**What the launcher refuses**, whatever it is told, with a sentence that
+names the value:
+
+- a bind of your home, of your Emacs directory whole, of the runtime
+  directory, of the whole file system, or of a secret place (`~/.ssh`,
+  `~/.gnupg`, `~/.authinfo`, `~/.netrc`, `~/.personal.el`, `~/.claude`,
+  mail programs' files, and more);
+- data for a profile that has a network: what can reach the web holds
+  nothing of yours;
+- data kept under a dot directory of your home or under `/tmp`, where
+  other sandboxed agents can read;
+- a bind whose place does not exist (it creates nothing for you);
+- a second profile while one is up: two sandboxed Emacsen running
+  together can signal each other;
+- a kernel that lets a program type into its own terminal, or whose
+  Landlock is too old to keep other sandboxed agents off a socket that
+  asks for no token;
+- a network that is this machine's own: a profile has no network, or a
+  network namespace of its own.
+
+**How you see it.** As text, in a terminal window of its own. The
+sandboxed Emacs draws in a tmux that the launcher runs with
+`tools/profile-tmux.conf`: no clipboard, no escape sequences passed
+through, no keys of tmux's own, and a red line across the top that says
+`SANDBOX: mail`. tmux draws that line, so nothing inside can paint over
+it. It is never shown in a terminal inside your Emacs (the launcher
+refuses where `INSIDE_EMACS` is set): its screen would be one of your
+buffers.
+
+**What other programs rely on.** While a profile is up and answering:
+
+```
+$XDG_RUNTIME_DIR/emacs-os-mcp-profiles/NAME/descriptor.json
+$XDG_RUNTIME_DIR/emacs-os-mcp-profiles/NAME/s/mcp.sock
+```
+
+`descriptor.json` is written once the socket answers and the launcher
+has seen from outside that the Emacs is solo and not in your network; it
+is removed when the Emacs ends. Its keys are `version` (1), `profile`,
+`socket`, `pid` (the sandbox's top process, as your system numbers it),
+`started` (seconds since 1970), `network` and `frame`. Only `s/` is
+visible inside the sandbox.
+
+**What a sandbox does not give you.** Read this before trusting one.
+
+- It limits what the Emacs can reach. It does not make the agent
+  honest: what the agent reads there can steer it, and whatever it can
+  write out (a draft, a reply to you) is its way to you. Never let one
+  agent have private data, untrusted text and a way out together.
+- The agent runs Lisp in that Emacs. Hiding tools would stop nothing;
+  the sandbox around the process is the only boundary.
+- A profile's Emacs lives on between conversations and can be left
+  changed. A fresh conversation is not a fresh sandbox: restart it.
+- Text that looks like a link is the agent's text. Do not open a link
+  from a sandboxed Emacs's window.
+- Nothing in a sandbox needs your password or passphrase. Never type one
+  into such a window, whatever it shows.
+- Linux only: it needs bubblewrap, tmux, python3 and unprivileged user
+  namespaces.
+
+## Private buffers
+
+A package of yours can show text in *your* Emacs that an agent driving
+it should not take in: what a sandboxed agent answered, say. It marks
+the buffer:
+
+```elisp
+(setq-local emacs-os-mcp-private t)
+```
+
+In a marked buffer `state` shows no visible text, `buffer_read` refuses,
+and `screenshot` refuses while the buffer is in a window of the frame.
+A package can tell that this Emacs honors the mark with
+`(default-boundp 'emacs-os-mcp-private)`.
+
+This guards against reading by accident and is not a boundary: `eval`,
+`run_command` and `send_keys` still reach every buffer. It covers a
+buffer's text only; the echo area, prompts, frame titles and messages
+are reported whatever the mark says, so keep such text out of those.
 
 ## Tools
 
@@ -210,7 +447,7 @@ when SLIME is installed (`auto`, the default).
 
 | File | Role |
 |---|---|
-| `emacs-os-mcp-http.el` | HTTP/1.1 on `make-network-process`. Origin, Host, path, method and token are checked as soon as the headers arrive, before any body is read. A missing or wrong token gets 401, an `Origin` header 403, GET and DELETE 405. Parsing is strict and bounded (header, body and connection limits, idle connections dropped), and the process filter never signals. Requests run one at a time from a timer, outside the process filter, so `C-g` works; every request gets exactly one reply. |
+| `emacs-os-mcp-http.el` | HTTP/1.1 on `make-network-process`, on loopback TCP ports or, for a solo Emacs, on one unix socket (where no token is asked for). Origin, Host, path, method and token are checked as soon as the headers arrive, before any body is read. A missing or wrong token gets 401, an `Origin` header 403, GET and DELETE 405. Parsing is strict and bounded (header, body and connection limits, idle connections dropped), and the process filter never signals. Requests run one at a time from a timer, outside the process filter, so `C-g` works; every request gets exactly one reply. |
 | `emacs-os-mcp-registry.el` | Several Emacsen behind one front door: instance names, the registry files, forwarding calls to the Emacs named by `emacs`, and taking over the front-door port when it frees. |
 | `emacs-os-mcp-protocol.el` | JSON-RPC: `initialize` (negotiates 2025-11-25, 2025-06-18 or 2025-03-26), `ping`, `tools/list` and `tools/call`. It adds the `emacs` argument to every tool and hands calls for another Emacs to the registry. Tool input schemas come from each handler's `MCP Parameters:` docstring section. JSON goes through Emacs's native `json-parse-string` and `json-serialize`. It is a hard fork of [mcp-server-lib.el](https://github.com/laurynas-biveinis/mcp-server-lib.el) by Laurynas Biveinis (GPLv3). |
 | `emacs-os-mcp-events.el` | The event journal. It watches window and frame changes, `command-error-function`, `set-message-functions`, minibuffer setup and exit, and EMMS. |

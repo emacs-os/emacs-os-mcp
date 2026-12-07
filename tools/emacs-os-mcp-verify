@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""emacs-os-mcp-verify: say whether emacs-os-mcp is set up, or what is missing.
+
+usage: emacs-os-mcp-verify [--port PORT] [--token-file FILE]
+                           [--claude-config FILE] [--name NAME]
+
+One line per check, "ok" or what is wrong and how to fix it; exit 0 only
+when every line is ok.  It reads the token to try it and never prints it,
+and of a client's entry it reads the keys, not the values.
+
+  token   the token file exists, is yours alone, and is in the runtime
+          directory (where each login gets a new one)
+  server  an Emacs answers on the port, and accepts that token
+  claude  Claude Code's entry for the server reads the token when it
+          connects and holds no copy of it
+"""
+import argparse
+import http.client
+import json
+import os
+import stat
+import sys
+
+p = argparse.ArgumentParser(add_help=True, description=__doc__,
+                            formatter_class=argparse.RawDescriptionHelpFormatter)
+p.add_argument("--port", type=int, default=8731)
+p.add_argument("--token-file")
+p.add_argument("--claude-config", default=os.path.expanduser("~/.claude.json"))
+p.add_argument("--name", default="emacs")
+a = p.parse_args()
+
+runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+new_place = os.path.join(runtime, "emacs-os-mcp", "token") if runtime else None
+old_place = os.path.expanduser("~/.emacs.d/emacs-os-mcp-token")
+token_file = a.token_file or (new_place if new_place and os.path.exists(new_place)
+                              else old_place if os.path.exists(old_place)
+                              else new_place or old_place)
+bad = 0
+
+
+def say(check, ok, text):
+    global bad
+    bad += 0 if ok else 1
+    print(f"{check}: {'ok' if ok else 'MISSING'}: {text}" if not ok or text
+          else f"{check}: ok")
+
+
+# token
+token = None
+try:
+    st = os.stat(token_file)
+    token = open(token_file).read().strip() or None
+    if not token:
+        say("token", False, f"{token_file} is empty. Delete it and turn emacs-os-mcp-mode on again")
+    elif stat.S_IMODE(st.st_mode) & 0o077:
+        say("token", False, f"{token_file} can be read by others. chmod 600 it")
+    elif new_place and os.path.realpath(token_file) != os.path.realpath(new_place) and not a.token_file:
+        say("token", False, f"it is still in {token_file}, which lasts for ever. Update emacs-os-mcp and restart Emacs: the token then moves to {new_place}")
+    else:
+        say("token", True, f"in {token_file}")
+except FileNotFoundError:
+    say("token", False, f"no token file at {token_file}. Start Emacs and turn emacs-os-mcp-mode on")
+except PermissionError:
+    say("token", False, f"{token_file} cannot be read")
+
+# server
+def ping(tok):
+    c = http.client.HTTPConnection("127.0.0.1", a.port, timeout=5)
+    h = {"Content-Type": "application/json"}
+    if tok:
+        h["Authorization"] = "Bearer " + tok
+    c.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+              headers=h)
+    r = c.getresponse()
+    r.read()
+    c.close()
+    return r.status
+
+
+try:
+    status = ping(token)
+    if status == 200:
+        say("server", True, f"an Emacs answers on 127.0.0.1:{a.port} and accepts the token")
+    elif status == 401:
+        say("server", False, f"an Emacs answers on port {a.port} but refuses the token in {token_file}. Turn emacs-os-mcp-mode off and on in that Emacs")
+    else:
+        say("server", False, f"port {a.port} answers HTTP {status}, which is not emacs-os-mcp")
+except (ConnectionRefusedError, OSError):
+    say("server", False, f"nothing answers on 127.0.0.1:{a.port}. Start Emacs with emacs-os-mcp-mode on")
+
+# claude
+try:
+    entry = json.load(open(a.claude_config)).get("mcpServers", {}).get(a.name)
+    if entry is None:
+        say("claude", False, f"Claude Code has no user-scope server called \"{a.name}\". In Emacs: M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
+    elif "Authorization" in {k for k in (entry.get("headers") or {})}:
+        say("claude", False, "its entry holds a copy of the token, which stops working at the next login. In Emacs: M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
+    elif "headersHelper" not in entry:
+        say("claude", False, "its entry sends no token. In Emacs: M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
+    elif token_file not in entry["headersHelper"]:
+        say("claude", False, f"its entry reads another token file than {token_file}. In Emacs: M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
+    else:
+        say("claude", True, "its entry reads the token when it connects and holds no copy")
+except FileNotFoundError:
+    say("claude", False, f"{a.claude_config} does not exist: Claude Code is not set up on this account")
+except (ValueError, PermissionError) as e:
+    say("claude", False, f"{a.claude_config} cannot be read ({type(e).__name__})")
+
+sys.exit(1 if bad else 0)

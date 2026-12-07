@@ -25,6 +25,11 @@
 ;; A small HTTP/1.1 server, in pure Emacs Lisp, that carries MCP's
 ;; Streamable HTTP transport (JSON responses, no SSE).
 ;;
+;; It listens on 127.0.0.1 ports and, for an Emacs that must have no port
+;; at all (a sandboxed profile), on a unix socket.  A unix socket asks
+;; for no token: its file is mode 600 in a directory only its owner can
+;; enter, so whoever can connect is already allowed to.
+;;
 ;; Robustness rules, because anything local can connect:
 ;; - bind 127.0.0.1 only; check Origin, Host, path, method and the bearer
 ;;   token as soon as the headers arrive, before reading any body;
@@ -46,7 +51,8 @@
 (defvar emacs-os-mcp-http--servers nil
   "The listening network processes, oldest first.
 Every instance has its own port; the front door also listens on the
-shared front-door port (see emacs-os-mcp-registry.el).")
+shared front-door port (see emacs-os-mcp-registry.el).  An Emacs that
+serves solo listens on one unix socket instead.")
 (defvar emacs-os-mcp-http--queue nil "Pending (PROC ID . BODY) requests, oldest first.")
 (defvar emacs-os-mcp-http--running nil
   "Recursion depths at which requests are running, innermost first.
@@ -54,7 +60,9 @@ A request may start while another is blocked in a nested command loop
 \(say, a synchronous eval waiting in a prompt), so the minibuffer tool
 can still answer that prompt.")
 (defvar emacs-os-mcp-http--scheduled nil "Non-nil while a run is scheduled.")
-(defvar emacs-os-mcp-http--token nil "The bearer token clients must send.")
+(defvar emacs-os-mcp-http--token nil
+  "The bearer token clients must send over TCP, or nil.
+With nil, no request over TCP is accepted.")
 
 (defconst emacs-os-mcp-http--max-head (* 64 1024) "Largest request head, in bytes.")
 (defconst emacs-os-mcp-http--max-body (* 16 1024 1024) "Largest request body, in bytes.")
@@ -63,6 +71,9 @@ can still answer that prompt.")
   "Seconds a client has to send a complete request.")
 (defconst emacs-os-mcp-http--max-response (* 64 1024 1024)
   "Largest response `emacs-os-mcp-http-post' accepts, in bytes.")
+(defconst emacs-os-mcp-http--max-socket-name 100
+  "Longest unix socket file name accepted, in bytes.
+The kernel's limit is 108, and a client may reach it by a longer path.")
 
 ;;; Responses
 
@@ -271,7 +282,9 @@ needed, `malformed' or `too-large' when the request must be refused."
       (funcall bad "403 Forbidden" "Host must be loopback"))
      ((not (string-match-p "\\`/mcp/?\\(\\?.*\\)?\\'" path))
       (funcall bad "404 Not Found" "Not found; the MCP endpoint is /mcp"))
-     ((not (emacs-os-mcp-http--token-ok-p headers))
+     ;; A unix socket's file permissions already decided who may connect.
+     ((not (or (process-get proc :emacs-os-mcp-local)
+               (emacs-os-mcp-http--token-ok-p headers)))
       (emacs-os-mcp-http--send
        proc "401 Unauthorized"
        (emacs-os-mcp-protocol--error nil emacs-os-mcp-protocol-error-invalid-request
@@ -384,11 +397,13 @@ needed, `malformed' or `too-large' when the request must be refused."
   (and (eq (process-type proc) 'network)
        (process-get proc :emacs-os-mcp-client)))
 
-(defun emacs-os-mcp-http--accept (_server client _message)
-  "Set up a newly accepted CLIENT connection."
+(defun emacs-os-mcp-http--accept (server client _message)
+  "Set up CLIENT, a connection newly accepted by the listener SERVER."
   (when (processp client)
     (set-process-query-on-exit-flag client nil)
     (process-put client :emacs-os-mcp-client t)
+    (when (and (processp server) (process-get server :emacs-os-mcp-local))
+      (process-put client :emacs-os-mcp-local t))
     (if (> (cl-count-if (lambda (p) (and (emacs-os-mcp-http--client-p p)
                                          (process-live-p p)))
                         (process-list))
@@ -426,10 +441,78 @@ the port.  Signal `file-error' if the port is taken."
           (append emacs-os-mcp-http--servers (list proc)))
     proc))
 
+(defun emacs-os-mcp-http--socket-p (file)
+  "Return non-nil if FILE is a unix socket."
+  (when-let* ((attrs (file-attributes file)))
+    (string-prefix-p "s" (file-attribute-modes attrs))))
+
+(defun emacs-os-mcp-http--socket-answers-p (file)
+  "Return non-nil if a process accepts connections on the socket FILE."
+  (condition-case nil
+      (let ((probe (make-network-process :name "emacs-os-mcp-probe" :family 'local
+                                         :service file :coding 'binary :noquery t)))
+        (delete-process probe)
+        t)
+    (error nil)))
+
+(defun emacs-os-mcp-http--private-directory (dir)
+  "Make DIR if it is missing; signal an error unless only you can enter it."
+  (unless (file-directory-p dir)
+    (with-file-modes #o700 (make-directory dir t)))
+  (let ((attrs (file-attributes dir 'integer)))
+    (unless (and attrs
+                 (eql (file-attribute-user-id attrs) (user-uid))
+                 (zerop (logand (file-modes dir) #o077)))
+      (error "The socket's directory %s must be yours and mode 700 (chmod 700 it)"
+             dir))))
+
+(defun emacs-os-mcp-http-listen-local (file)
+  "Also listen on the unix socket FILE, where no token is asked for.
+The file's permissions are the check: FILE gets mode 600, in a
+directory that is yours with mode 700 (made if missing).  A socket
+left there by a dead Emacs is replaced.  Signal an error if the
+directory is open to others, if FILE's name is too long for a socket,
+if FILE is something other than a socket, or if a live process
+answers on it.  Return the listening process."
+  (let ((file (expand-file-name file)))
+    (when (> (string-bytes file) emacs-os-mcp-http--max-socket-name)
+      (error "Socket name too long (%d bytes, at most %d): %s"
+             (string-bytes file) emacs-os-mcp-http--max-socket-name file))
+    (emacs-os-mcp-http--private-directory (file-name-directory file))
+    (when (file-attributes file)
+      (cond ((not (emacs-os-mcp-http--socket-p file))
+             (error "Not a socket, so not replaced: %s" file))
+            ((emacs-os-mcp-http--socket-answers-p file)
+             (error "Another process already answers on %s" file))
+            (t (delete-file file))))
+    (let ((proc (with-file-modes #o600
+                  (make-network-process
+                   :name "emacs-os-mcp"
+                   :server t
+                   :family 'local
+                   :service file
+                   :coding 'binary
+                   :noquery t
+                   :filter #'emacs-os-mcp-http--filter
+                   :sentinel #'emacs-os-mcp-http--sentinel
+                   :log #'emacs-os-mcp-http--accept))))
+      (process-put proc :emacs-os-mcp-local file)
+      (set-file-modes file #o600)
+      (setq emacs-os-mcp-http--servers
+            (append emacs-os-mcp-http--servers (list proc)))
+      ;; Emacs does not remove a socket's file when it exits.
+      (add-hook 'kill-emacs-hook #'emacs-os-mcp-http-stop)
+      proc)))
+
 (defun emacs-os-mcp-http-unlisten (proc)
-  "Stop the listener PROC; connections it accepted are left alone."
+  "Stop the listener PROC; connections it accepted are left alone.
+A unix socket's file is removed with it."
   (setq emacs-os-mcp-http--servers (delq proc emacs-os-mcp-http--servers))
-  (when (process-live-p proc) (delete-process proc)))
+  (let ((file (process-get proc :emacs-os-mcp-local))
+        (live (process-live-p proc)))
+    (when live (delete-process proc))
+    ;; Only while it was ours: a dead listener's name may be another's now.
+    (when (and file live) (ignore-errors (delete-file file)))))
 
 (defun emacs-os-mcp-http-start (port token)
   "Listen on 127.0.0.1:PORT only, requiring bearer TOKEN.
@@ -438,8 +521,16 @@ PORT 0 picks a free port.  Return the port."
   (setq emacs-os-mcp-http--token token)
   (process-contact (emacs-os-mcp-http-listen port) :service))
 
+(defun emacs-os-mcp-http-start-local (file)
+  "Listen on the unix socket FILE only: no TCP port and no token.
+See `emacs-os-mcp-http-listen-local'.  Return FILE, expanded."
+  (emacs-os-mcp-http-stop)
+  (setq emacs-os-mcp-http--token nil)
+  (process-get (emacs-os-mcp-http-listen-local file) :emacs-os-mcp-local))
+
 (defun emacs-os-mcp-http-stop ()
   "Stop every listener and drop pending requests."
+  (remove-hook 'kill-emacs-hook #'emacs-os-mcp-http-stop)
   (mapc #'emacs-os-mcp-http-unlisten emacs-os-mcp-http--servers)
   (dolist (p (process-list))
     (when (emacs-os-mcp-http--client-p p)
@@ -468,10 +559,11 @@ PORT 0 picks a free port.  Return the port."
 
 (defun emacs-os-mcp-http-post (port token body callback &optional timeout)
   "POST BODY (UTF-8 bytes) to http://127.0.0.1:PORT/mcp without blocking.
-Send bearer TOKEN.  Call CALLBACK once, from a sentinel or timer, with
-\(STATUS RESPONSE-BODY) on an answer, or (nil REASON) on failure:
-REASON is `refused' when nothing listens on PORT, `timeout' after
-TIMEOUT seconds (default 57), or a string."
+PORT may instead be the file name of a unix socket to post to.  Send
+bearer TOKEN unless it is nil.  Call CALLBACK once, from a sentinel or
+timer, with (STATUS RESPONSE-BODY) on an answer, or (nil REASON) on
+failure: REASON is `refused' when nothing listens there, `timeout'
+after TIMEOUT seconds (default 57), or a string."
   (let* ((done nil) (proc nil) (timer nil)
          (finish
           (lambda (status data)
@@ -487,8 +579,11 @@ TIMEOUT seconds (default 57), or a string."
                   (error (message "emacs-os-mcp: forward callback failed: %s"
                                   (error-message-string err))))))))
          (request
-          (concat (format "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n" port)
-                  (format "Authorization: Bearer %s\r\n" token)
+          (concat "POST /mcp HTTP/1.1\r\n"
+                  (if (stringp port)
+                      "Host: localhost\r\n"
+                    (format "Host: 127.0.0.1:%d\r\n" port))
+                  (if token (format "Authorization: Bearer %s\r\n" token) "")
                   "Content-Type: application/json\r\n"
                   "Accept: application/json, text/event-stream\r\n"
                   (format "Content-Length: %d\r\n" (string-bytes body))
@@ -496,9 +591,9 @@ TIMEOUT seconds (default 57), or a string."
                   body)))
     (condition-case err
         (setq proc
-              (make-network-process
+              (apply
+               #'make-network-process
                :name "emacs-os-mcp-forward"
-               :host "127.0.0.1" :service port :family 'ipv4
                :coding 'binary :nowait t :noquery t
                :filter
                (lambda (p chunk)
@@ -520,10 +615,17 @@ TIMEOUT seconds (default 57), or a string."
                      (if parsed
                          (funcall finish (car parsed) (cdr parsed))
                        (funcall finish nil (format "Connection closed without a \
-complete answer (%s)" (string-trim event))))))))))
-      (error (funcall finish nil (if (string-match-p "refused" (error-message-string err))
+complete answer (%s)" (string-trim event))))))))
+               (if (stringp port)
+                   (list :family 'local :service (expand-file-name port))
+                 (list :host "127.0.0.1" :service port :family 'ipv4))))
+      (error (funcall finish nil (if (string-match-p "refused\\|No such file"
+                                                     (error-message-string err))
                                      'refused
                                    (error-message-string err)))))
+    ;; A unix socket nobody listens on fails at once, with no sentinel call.
+    (when (and (processp proc) (not done) (eq (process-status proc) 'failed))
+      (funcall finish nil 'refused))
     (when (processp proc)
       (process-put proc :len 0)
       (unless done

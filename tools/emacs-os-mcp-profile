@@ -1,0 +1,437 @@
+#!/bin/bash
+# emacs-os-mcp-profile: run an Emacs in a sandbox, alone, for one agent.
+#
+# A "profile" is one sandboxed Emacs: its own init directory, its own
+# empty home, no way to your other Emacsen, and exactly the directories
+# you name bound in.  It serves emacs-os-mcp solo on one unix socket (no
+# TCP port, no token) and draws on a terminal, inside a tmux of this
+# script's own.  The README says what this holds and what it does not.
+#
+# usage:
+#   emacs-os-mcp-profile start NAME --init-directory DIR [OPTION]...
+#   emacs-os-mcp-profile stop NAME
+#   emacs-os-mcp-profile show NAME       attach this terminal to its screen
+#   emacs-os-mcp-profile status [NAME]
+#
+# options of start:
+#   --init-directory DIR     the profile's init (early-init.el, init.el);
+#                            bound read-only at its real path
+#   --package DIR            a package directory, read-only at its real
+#                            path; may be repeated
+#   --network none           no network at all (the default)
+#   --network open           the web, through a network namespace of the
+#                            profile's own (pasta): no way to this
+#                            machine's own ports, your LAN or your tailnet.
+#                            Such a profile gets no data bind.
+#   --read-only HOST INSIDE  bind HOST read-only at INSIDE (under the home)
+#   --writable HOST INSIDE   bind HOST writable at INSIDE (under the home)
+#   --overlay INSIDE         a throwaway writable layer over a read-only
+#                            bind at INSIDE
+#   --dry-run                check everything, print the sandbox's command
+#                            line, start nothing
+#
+# Every value comes as an argument; this script reads no setting.  It
+# refuses, with a sentence that names the value, whatever would break the
+# rules at "refuse" below.  It never creates a directory it is asked to
+# bind.
+#
+# Where things are, by NAME alone (the layout other programs rely on):
+#   $XDG_RUNTIME_DIR/emacs-os-mcp-profiles/NAME/descriptor.json
+#   $XDG_RUNTIME_DIR/emacs-os-mcp-profiles/NAME/s/mcp.sock
+# descriptor.json exists while the profile is up and its socket answers.
+set -u
+LC_ALL=C
+
+here=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+self=$(readlink -f "$0")
+# The Landlock version from which a sandboxed agent of Workbench's cannot
+# connect to a unix socket made outside its lane.  Below it, a socket with
+# no token is open to any such agent.
+LANDLOCK_NEEDED=9
+
+refuse() { printf 'emacs-os-mcp-profile: refused: %s\n' "$*" >&2; exit 3; }
+fail()   { printf 'emacs-os-mcp-profile: %s\n' "$*" >&2; exit 1; }
+usage()  { sed -n '9,29p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+[ $# -ge 1 ] || usage
+action=$1; shift
+
+runtime=${XDG_RUNTIME_DIR:-}
+[ -n "$runtime" ] && [ -d "$runtime" ] && [ -w "$runtime" ] \
+    || fail "no usable XDG_RUNTIME_DIR; a profile's socket has nowhere private to be"
+runtime=$(readlink -f "$runtime")
+base=$runtime/emacs-os-mcp-profiles
+tmux_socket=$base/tmux.sock
+home=$(readlink -f "${HOME:?}")
+
+check_name() {
+    case $1 in
+        ''|.*|-*|*[!A-Za-z0-9_.-]*) refuse "\"$1\" is not a profile name (1-32 of A-Z a-z 0-9 _ . -, not starting with . or -)" ;;
+    esac
+    [ ${#1} -le 32 ] || refuse "the profile name \"$1\" is longer than 32 characters"
+}
+
+tm() { tmux -S "$tmux_socket" -f "$here/tools/profile-tmux.conf" "$@"; }
+
+# Print "up" and return 0 if profile $1 has a descriptor whose process lives.
+descriptor_live() {
+    local d=$base/$1/descriptor.json pid
+    [ -f "$d" ] || return 1
+    pid=$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$d" | head -n 1)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+# One request over the profile's socket; python3 is the only client here.
+# $1 socket, $2 "ping" or "solo".  Exit 0 when the answer is as it must be.
+ask_socket() {
+    python3 - "$1" "$2" <<'PY'
+import http.client, json, socket, sys
+path, what = sys.argv[1], sys.argv[2]
+def post(method):
+    c = http.client.HTTPConnection("localhost", timeout=5)
+    c.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.sock.settimeout(5)
+    c.sock.connect(path)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method})
+    c.request("POST", "/mcp", body=body, headers={"Content-Type": "application/json"})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    if r.status != 200:
+        sys.exit(1)
+    return json.loads(data)
+try:
+    if what == "ping":
+        post("ping")
+    else:
+        tools = post("tools/list")["result"]["tools"]
+        names = [t["name"] for t in tools]
+        if "state" not in names:
+            sys.exit("the server on the socket has no state tool")
+        if "emacs_list" in names:
+            sys.exit("the server on the socket is not solo: it has emacs_list")
+        if any("emacs" in t.get("inputSchema", {}).get("properties", {}) for t in tools):
+            sys.exit("the server on the socket is not solo: tools take an emacs argument")
+except SystemExit:
+    raise
+except Exception:
+    sys.exit(1)
+PY
+}
+
+landlock_version() {
+    python3 -c 'import ctypes; print(ctypes.CDLL(None, use_errno=True).syscall(444, 0, 0, 1))' 2>/dev/null
+}
+
+# ---------------------------------------------------------------- show
+do_show() {
+    check_name "$1"
+    [ -z "${INSIDE_EMACS:-}" ] \
+        || refuse "this terminal is inside an Emacs (INSIDE_EMACS=$INSIDE_EMACS): a sandbox's screen must not become a buffer of your own Emacs. Use a terminal window of its own"
+    [ -t 0 ] && [ -t 1 ] || fail "show needs a terminal"
+    tm has-session -t "=$1" 2>/dev/null || fail "the profile \"$1\" is not up"
+    exec tmux -S "$tmux_socket" attach-session -t "=$1"
+}
+
+# -------------------------------------------------------------- status
+do_status() {
+    local n any=0
+    for d in "$base"/*/; do
+        [ -d "$d" ] || continue
+        n=$(basename "$d")
+        [ $# -eq 0 ] || [ "$1" = "$n" ] || continue
+        if descriptor_live "$n"; then
+            printf '%s: up (%s)\n' "$n" "$base/$n/s/mcp.sock"; any=1
+        elif [ $# -gt 0 ]; then
+            printf '%s: not up\n' "$n"
+        fi
+    done
+    [ $# -eq 0 ] || [ -d "$base/$1" ] || printf '%s: not up\n' "$1"
+    [ $any -eq 1 ] || [ $# -gt 0 ] || echo "no profile is up"
+}
+
+# ---------------------------------------------------------------- stop
+do_stop() {
+    check_name "$1"
+    local d=$base/$1/descriptor.json pid i
+    if [ -f "$d" ]; then
+        pid=$(sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' "$d" | head -n 1)
+        # Only the pid this script recorded for this profile, nothing else.
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    fi
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        tm has-session -t "=$1" 2>/dev/null || break
+        sleep 0.3
+    done
+    tm kill-session -t "=$1" 2>/dev/null
+    rm -f "$d" "$base/$1/s/mcp.sock"
+    echo "$1: stopped"
+}
+
+# --------------------------------------------------------------- start
+# Refuse a bind of HOST ($1, already a real path); $2 says what it is for.
+refuse_place() {
+    local p=$1 what=$2 s
+    case "$home/" in "$p"/*) refuse "$what $p is your home or holds it: a profile sees nothing of your home but what is named" ;; esac
+    [ "$p" != / ] || refuse "$what is the whole file system"
+    case "$p/" in "$runtime"/*) refuse "$what $p is in your runtime directory, where your sockets and tokens are" ;; esac
+    case "$runtime/" in "$p"/*) refuse "$what $p holds your runtime directory" ;; esac
+    for s in .emacs.d .config/emacs; do
+        [ "$p" != "$home/$s" ] || refuse "$what $p is your Emacs directory whole: name the init directory and the packages, never all of it"
+    done
+    for s in .ssh .gnupg .authinfo .authinfo.gpg .netrc .personal.el .claude .claude.json \
+             .wl .folders .elmo .mbsyncrc .msmtprc .password-store .aws .kube .docker \
+             .config/gh .config/workbench .local/share/keyrings \
+             .emacs.d/emacs-os-mcp-token .emacs.d/backups; do
+        case "$p/" in "$home/$s"/*) refuse "$what $p is, or is in, a secret place (~/$s)" ;; esac
+        case "$home/$s/" in "$p"/*) refuse "$what $p holds a secret place (~/$s)" ;; esac
+    done
+}
+
+# Refuse a data bind's HOST ($1) by where it is.
+refuse_data_place() {
+    local p=$1 rest
+    case "$p/" in
+        /tmp/*|/var/tmp/*) refuse "the data bind $p is under /tmp: other sandboxed agents read and write there" ;;
+    esac
+    case "$p/" in
+        "$home"/*)
+            rest=${p#"$home"/}
+            case $rest in .*) refuse "the data bind $p is under a dot entry of your home (~/${rest%%/*}): other sandboxed agents read those. Keep it in a directory of its own and hide it from them by name" ;; esac ;;
+    esac
+}
+
+# INSIDE ($1) must be a place under the sandbox's home; print it expanded.
+inside_place() {
+    local p=$1
+    case $p in "~/"*) p=$home/${p#"~/"} ;; esac
+    case $p in
+        "$home"/?*) ;;
+        *) refuse "the place inside \"$1\" is not under the home (~/...)" ;;
+    esac
+    case $p in */../*|*/..|*/./*) refuse "the place inside \"$1\" has . or .. in it" ;; esac
+    printf '%s' "${p%/}"
+}
+
+do_start() {
+    local name=$1; shift
+    check_name "$name"
+    local init='' network=none dry=0
+    local -a packages=() ro_host=() ro_in=() rw_host=() rw_in=() overlays=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --init-directory) [ $# -ge 2 ] || usage; init=$2; shift 2 ;;
+            --package)   [ $# -ge 2 ] || usage; packages+=("$2"); shift 2 ;;
+            --network)   [ $# -ge 2 ] || usage; network=$2; shift 2 ;;
+            --read-only) [ $# -ge 3 ] || usage; ro_host+=("$2"); ro_in+=("$3"); shift 3 ;;
+            --writable)  [ $# -ge 3 ] || usage; rw_host+=("$2"); rw_in+=("$3"); shift 3 ;;
+            --overlay)   [ $# -ge 2 ] || usage; overlays+=("$2"); shift 2 ;;
+            --dry-run)   dry=1; shift ;;
+            *) refuse "\"$1\" is not an option of start" ;;
+        esac
+    done
+
+    # ---- refuse: the machine
+    local v
+    for v in bwrap tmux python3 emacs; do
+        command -v "$v" >/dev/null 2>&1 || fail "$v is not installed"
+    done
+    v=$(cat /proc/sys/dev/tty/legacy_tiocsti 2>/dev/null || echo missing)
+    [ "$v" = 0 ] || refuse "this kernel lets a program type into its own terminal (dev.tty.legacy_tiocsti is $v, not 0), so a sandbox on a terminal could type into yours"
+    v=$(landlock_version)
+    case $v in ''|*[!0-9]*) refuse "cannot read the kernel's Landlock version, so cannot tell that other sandboxed agents are kept off this profile's socket" ;; esac
+    [ "$v" -ge "$LANDLOCK_NEEDED" ] || refuse "the kernel's Landlock is version $v, below $LANDLOCK_NEEDED: any sandboxed agent of yours could connect to this profile's socket, which asks for no token"
+
+    # ---- refuse: the network
+    case $network in
+        none) ;;
+        open) command -v pasta >/dev/null 2>&1 && command -v ip >/dev/null 2>&1 \
+                  || refuse "an open network needs pasta (the passt package) and ip: a profile gets a network namespace of its own or none, never this machine's" ;;
+        *) refuse "\"$network\" is not a network (none, open)" ;;
+    esac
+
+    # ---- refuse: the binds
+    [ -n "$init" ] || refuse "no --init-directory"
+    local p i
+    [ -d "$init" ] || refuse "the init directory $init does not exist (nothing is created for you)"
+    init=$(readlink -f "$init"); refuse_place "$init" "the init directory"
+    for i in "${!packages[@]}"; do
+        p=${packages[$i]}
+        [ -d "$p" ] || refuse "the package directory $p does not exist"
+        p=$(readlink -f "$p"); refuse_place "$p" "the package directory"; packages[$i]=$p
+    done
+    if [ "$network" != none ] && [ $(( ${#ro_host[@]} + ${#rw_host[@]} )) -gt 0 ]; then
+        refuse "a profile with a network gets no data bind at all: what can reach the web must hold nothing of yours"
+    fi
+    for i in "${!ro_host[@]}"; do
+        p=${ro_host[$i]}
+        [ -e "$p" ] || refuse "the read-only bind $p does not exist (nothing is created for you)"
+        p=$(readlink -f "$p"); refuse_place "$p" "the read-only bind"; refuse_data_place "$p"
+        ro_host[$i]=$p; ro_in[$i]=$(inside_place "${ro_in[$i]}") || exit 3
+    done
+    for i in "${!rw_host[@]}"; do
+        p=${rw_host[$i]}
+        [ -d "$p" ] || refuse "the writable bind $p does not exist or is not a directory (nothing is created for you)"
+        p=$(readlink -f "$p"); refuse_place "$p" "the writable bind"; refuse_data_place "$p"
+        rw_host[$i]=$p; rw_in[$i]=$(inside_place "${rw_in[$i]}") || exit 3
+    done
+    for i in "${!overlays[@]}"; do
+        overlays[$i]=$(inside_place "${overlays[$i]}") || exit 3
+    done
+
+    # ---- refuse: the socket's name, and company
+    local dir=$base/$name socket=$base/$name/s/mcp.sock n
+    [ ${#socket} -le 100 ] || refuse "the socket's name $socket is ${#socket} bytes, over 100"
+    for p in "$base"/*/; do
+        [ -d "$p" ] || continue
+        n=$(basename "$p")
+        if descriptor_live "$n"; then
+            [ "$n" != "$name" ] || refuse "the profile \"$name\" is already up"
+            refuse "the profile \"$n\" is up: one profile at a time (two sandboxed Emacsen running together can signal each other). Stop it first"
+        fi
+    done
+
+    # ---- the sandbox's command line
+    local uid inside_run
+    uid=$(id -u); inside_run=/run/user/$uid
+    local -a cmd=(bwrap --unshare-all --die-with-parent --clearenv)
+    if [ "$network" = open ]; then
+        # The namespace is pasta's (below), made before bwrap runs; bwrap
+        # keeps it instead of making an empty one.
+        cmd+=(--share-net --ro-bind "$dir/resolv.conf" /etc/resolv.conf
+              --ro-bind "$dir/hosts" /etc/hosts --ro-bind "$dir/nsswitch.conf" /etc/nsswitch.conf)
+        for p in /etc/ssl /etc/ca-certificates /etc/pki; do
+            [ -e "$p" ] && cmd+=(--ro-bind "$p" "$p")
+        done
+    fi
+    cmd+=(--ro-bind /usr /usr)
+    for p in /bin /sbin /lib /lib64; do
+        if [ -L "$p" ]; then cmd+=(--symlink "$(readlink "$p")" "$p")
+        elif [ -d "$p" ]; then cmd+=(--ro-bind "$p" "$p"); fi
+    done
+    for p in /etc/fonts /etc/localtime; do
+        [ -e "$p" ] && cmd+=(--ro-bind "$p" "$p")
+    done
+    # Emacs finds its init directory only if it can look its user up.
+    cmd+=(--ro-bind "$dir/passwd" /etc/passwd --ro-bind "$dir/group" /etc/group)
+    cmd+=(--proc /proc --dev /dev --tmpfs /tmp --tmpfs "$home" --tmpfs "$inside_run")
+    cmd+=(--bind "$dir/s" "$inside_run/emacs-os-mcp")
+    cmd+=(--ro-bind "$here" "$here" --ro-bind "$init" "$init")
+    for p in "${packages[@]+"${packages[@]}"}"; do cmd+=(--ro-bind "$p" "$p"); done
+    for i in "${!ro_host[@]}"; do cmd+=(--ro-bind "${ro_host[$i]}" "${ro_in[$i]}"); done
+    for p in "${overlays[@]+"${overlays[@]}"}"; do cmd+=(--overlay-src "$p" --tmp-overlay "$p"); done
+    for i in "${!rw_host[@]}"; do cmd+=(--bind "${rw_host[$i]}" "${rw_in[$i]}"); done
+    cmd+=(--chdir "$home"
+          --setenv HOME "$home" --setenv PATH /usr/bin --setenv LANG "${LANG:-C.UTF-8}"
+          --setenv TERM tmux-256color --setenv XDG_RUNTIME_DIR "$inside_run"
+          --setenv USER "$(id -un)" --setenv LOGNAME "$(id -un)"
+          --setenv EMACSNATIVELOADPATH "$home/.cache/eln-cache/"
+          --setenv EMACS_OS_MCP_PROFILE "$name"
+          --setenv EMACS_OS_MCP_SOLO_SOCKET "$inside_run/emacs-os-mcp/mcp.sock")
+    cmd+=(emacs -nw "--init-directory=$init" -L "$here" --eval
+          '(progn (require (quote emacs-os-mcp)) (setq emacs-os-mcp-socket (getenv "EMACS_OS_MCP_SOLO_SOCKET")) (emacs-os-mcp-mode 1))')
+
+    if [ "$network" = open ]; then
+        # pasta gives the sandbox a network namespace of its own with a way
+        # out through this machine's sockets.  Held down so that nothing
+        # leads back here (checked on 2026-12-06, see the README):
+        #   -4                  no IPv6 at all
+        #   -a/-n/-g            an address and gateway of a documentation
+        #                       network, so no real network is "local"
+        #   --no-map-gw         the gateway is not this machine's loopback
+        #   -t/-u/-T/-U none    no port is forwarded, in either direction
+        #                       (pasta's default forwards this machine's
+        #                       loopback ports into the namespace)
+        #   --dns-forward       names are resolved by this machine's
+        #                       resolver, reached at an address of its own
+        # Then, still outside the sandbox and with the namespace's own
+        # rights, every private, shared and local range is cut off by a
+        # route; the sandbox inside has no right to remove one.  If a route
+        # cannot be set, nothing starts.
+        cmd=(pasta --config-net -4 --no-map-gw -t none -u none -T none -U none
+             -a 192.0.2.2 -n 24 -g 192.0.2.1 --dns-forward 192.0.2.53 --
+             sh -c 'for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 224.0.0.0/4 240.0.0.0/4; do ip route add blackhole "$net" || exit 97; done; exec "$@"'
+             sh "${cmd[@]}")
+    fi
+
+    if [ $dry -eq 1 ]; then
+        printf '%q ' "${cmd[@]}"; printf '\n'
+        exit 0
+    fi
+
+    # ---- start it, in a tmux of our own, and wait for its descriptor
+    umask 077
+    mkdir -p "$dir/s" || fail "cannot make $dir/s"
+    chmod 700 "$base" "$dir" "$dir/s"
+    rm -f "$dir/descriptor.json" "$dir/s/mcp.sock"
+    printf '%s:x:%s:%s:%s:%s:/bin/sh\n' "$(id -un)" "$uid" "$(id -g)" "$(id -un)" "$home" >"$dir/passwd"
+    printf '%s:x:%s:\n' "$(id -gn)" "$(id -g)" >"$dir/group"
+    if [ "$network" = open ]; then
+        echo "nameserver 192.0.2.53" >"$dir/resolv.conf"
+        echo "127.0.0.1 localhost" >"$dir/hosts"
+        echo "hosts: files dns" >"$dir/nsswitch.conf"
+    fi
+    tm has-session -t "=$name" 2>/dev/null && tm kill-session -t "=$name"
+    local quoted
+    quoted=$(printf '%q ' "$self" supervise "$name" "$network" "${cmd[@]}")
+    tm new-session -d -s "$name" -x 200 -y 50 "$quoted" || fail "tmux did not start"
+    for i in $(seq 1 100); do
+        [ -f "$dir/descriptor.json" ] && { echo "$name: up ($socket)"; exit 0; }
+        tm has-session -t "=$name" 2>/dev/null || break
+        sleep 0.2
+    done
+    tm kill-session -t "=$name" 2>/dev/null
+    [ -f "$dir/why" ] && fail "the profile \"$name\" did not come up: $(cat "$dir/why")"
+    fail "the profile \"$name\" did not come up (its Emacs ended, or its socket never answered)"
+}
+
+# ----------------------------------------------------------- supervise
+# Runs in the tmux pane, as the sandbox's parent: start it, write the
+# descriptor once it answers and is alone, remove the descriptor when it
+# ends.  Arguments: NAME NETWORK COMMAND...
+do_supervise() {
+    local name=$1 network=$2; shift 2
+    local dir=$base/$name socket=$base/$name/s/mcp.sock pid child i ok=0
+    rm -f "$dir/why"
+    # A background job's input is /dev/null unless it is given another:
+    # hand the sandbox this pane's terminal.
+    exec 3<&0
+    "$@" <&3 3<&- &
+    pid=$!
+    exec 3<&-
+    (
+        for i in $(seq 1 150); do
+            kill -0 "$pid" 2>/dev/null || exit 0
+            [ -S "$socket" ] && ask_socket "$socket" ping && { ok=1; break; }
+            sleep 0.2
+        done
+        [ $ok -eq 1 ] || { echo "its socket never answered" >"$dir/why"; kill "$pid"; exit 0; }
+        why=$(ask_socket "$socket" solo 2>&1) || { echo "${why:-it is not solo}" >"$dir/why"; kill "$pid"; exit 0; }
+        # The sandbox must be in a network namespace that is not the host's.
+        child=$(pgrep -P "$pid" | head -n 1)
+        if [ -z "$child" ] || [ "$(readlink "/proc/$child/ns/net" 2>/dev/null)" = "$(readlink /proc/self/ns/net)" ] \
+               || [ -z "$(readlink "/proc/$child/ns/net" 2>/dev/null)" ]; then
+            echo "its network namespace is the host's, or cannot be read" >"$dir/why"; kill "$pid"; exit 0
+        fi
+        python3 - "$dir/descriptor.json" "$name" "$socket" "$pid" "$network" <<'PY'
+import json, os, sys, time
+path, name, sock, pid, network = sys.argv[1:6]
+tmp = path + ".tmp"
+with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    json.dump({"version": 1, "profile": name, "socket": sock, "pid": int(pid),
+               "started": time.time(), "network": network, "frame": "terminal"}, f)
+os.rename(tmp, path)
+PY
+    ) </dev/null >/dev/null 2>&1 &
+    wait "$pid"
+    rm -f "$dir/descriptor.json" "$dir/s/mcp.sock"
+}
+
+case $action in
+    start)     [ $# -ge 1 ] || usage; do_start "$@" ;;
+    stop)      [ $# -eq 1 ] || usage; do_stop "$1" ;;
+    show)      [ $# -eq 1 ] || usage; do_show "$1" ;;
+    status)    do_status "$@" ;;
+    supervise) [ $# -ge 3 ] || usage; do_supervise "$@" ;;
+    *) usage ;;
+esac

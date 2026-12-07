@@ -1,0 +1,37 @@
+#!/bin/sh
+# solo-emacs: start a throwaway Emacs that serves emacs-os-mcp solo on a
+# unix socket, with no terminal and no window.  For tests: this package's
+# own, and those of a client that speaks the socket's wire.
+#
+# usage: solo-emacs SOCKET [STATE-DIRECTORY]
+#
+# SOCKET is the socket file to serve on (at most 100 bytes long).  Its
+# directory is made with mode 700 if it is missing.  The Emacs is `emacs
+# -Q' with a home and a runtime directory of its own, in STATE-DIRECTORY
+# (default: "state" beside the socket's directory), so it reads and
+# writes nothing of yours.  It is not sandboxed: it is a stand-in for a
+# sandboxed Emacs, not one.
+#
+# This script becomes the Emacs: its pid is the Emacs's pid.  Stop it
+# with a signal to that pid (kill PID); the socket file goes with it.
+# The socket is ready when `tools/mcp-test.py unix:SOCKET - ping' answers.
+set -eu
+
+[ $# -ge 1 ] || { echo "usage: solo-emacs SOCKET [STATE-DIRECTORY]" >&2; exit 2; }
+case $1 in /*) socket=$1 ;; *) socket=$PWD/$1 ;; esac
+here=$(cd "$(dirname "$0")/.." && pwd)
+state=${2:-$(dirname "$(dirname "$socket")")/state}
+
+umask 077
+mkdir -p "$(dirname "$socket")" "$state/home" "$state/run"
+
+# The socket's name reaches Emacs in the environment, never spliced into
+# Lisp, so no name can be read as code.
+exec env -i HOME="$state/home" XDG_RUNTIME_DIR="$state/run" \
+     PATH="$PATH" LANG="${LANG:-C.UTF-8}" TERM=dumb \
+     EMACS_OS_MCP_SOLO_SOCKET="$socket" \
+     "${EMACS:-emacs}" -Q --fg-daemon=solo -L "$here" --eval \
+     '(progn (require (quote emacs-os-mcp))
+             (setq emacs-os-mcp-socket (getenv "EMACS_OS_MCP_SOLO_SOCKET"))
+             (emacs-os-mcp-mode 1)
+             (unless emacs-os-mcp-mode (kill-emacs 1)))'
