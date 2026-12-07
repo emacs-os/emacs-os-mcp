@@ -830,7 +830,7 @@ Return nil if it refused nothing."
                      "--read-only" (expand-file-name "store" home) "~/Mail"
                      "--writable" (expand-file-name "outbox" home) "~/outbox"
                      "--dry-run")))
-          (should (string-match-p "\\`bwrap --unshare-all --die-with-parent --clearenv " line))
+          (should (string-match-p "\\`bwrap --unshare-all --unshare-user --uid [0-9]+ --gid [0-9]+ --die-with-parent --clearenv " line))
           (should-not (string-match-p "--share-net\\|--new-session" line)))
         (refused "not a profile name" "../x" "--init-directory" init)
         (refused "not a profile name" ".hidden" "--init-directory" init)
@@ -929,7 +929,9 @@ Its descriptor has exactly the agreed keys and goes when it stops."
         (should (string-prefix-p "(\"lo\")"
                                  (inside "(delete-dups (mapcar (function car) (network-interface-list)))")))
         (should (string-prefix-p "(nil nil t)"
-                                 (inside "(list emacs-os-mcp-registry--name (file-exists-p emacs-os-mcp-token-file) (string-prefix-p \"Made-up mail Emacs.\" emacs-os-mcp-protocol-instructions))"))))
+                                 (inside "(list emacs-os-mcp-registry--name (file-exists-p emacs-os-mcp-token-file) (string-prefix-p \"Made-up mail Emacs.\" emacs-os-mcp-protocol-instructions))")))
+        (should (string-prefix-p (format "(%d t)" (user-real-uid))
+                                 (inside "(list (user-real-uid) (equal (file-name-directory user-init-file) user-emacs-directory))"))))
       ;; One at a time, and not twice.
       (should (string-match-p "one profile at a time"
                               (eomcp-test--refusal "start" "other" "--init-directory" init)))
@@ -973,9 +975,17 @@ Neither by 127.0.0.1 nor by the address of its own gateway."
                      (eomcp-test--refusal "start" "web" "--init-directory" init
                                           "--network" "open" "--read-only"
                                           (expand-file-name "store" home) "~/x")))
+            (write-region "(setq emacs-os-mcp-profile-instructions \"Made-up web Emacs.\")\n"
+                          nil (expand-file-name "init.el" init) nil 'silent)
             (let ((inhibit-message t))
               (setq eomcp-test--launcher-up "web")
               (emacs-os-mcp-profile-start "web" t))
+            ;; It runs as you and loaded its own init, as a profile with no
+            ;; network does (pasta's namespace would make it uid 0, and an
+            ;; Emacs that cannot find its user skips its init directory).
+            (should (string-prefix-p
+                     (format "(%d t t)" (user-real-uid))
+                     (inside "(list (user-real-uid) (string-prefix-p \"Made-up web Emacs.\" emacs-os-mcp-protocol-instructions) (equal (file-name-directory user-init-file) user-emacs-directory))")))
             ;; Without blocking that Emacs: try both ways back, then look.
             (inside (format "(progn (setq eomcp-tried nil)
   (dolist (host '(\"127.0.0.1\" \"192.0.2.1\"))

@@ -82,17 +82,19 @@ descriptor_live() {
 }
 
 # One request over the profile's socket; python3 is the only client here.
-# $1 socket, $2 "ping" or "solo".  Exit 0 when the answer is as it must be.
+# $1 socket, $2 "ping" or "solo" (then $3 the uid the Emacs must run as and
+# $4 its init directory).  Exit 0 when the answer is as it must be.
 ask_socket() {
-    python3 - "$1" "$2" <<'PY'
+    python3 - "$@" <<'PY'
 import http.client, json, socket, sys
+import os
 path, what = sys.argv[1], sys.argv[2]
-def post(method):
+def post(method, params=None):
     c = http.client.HTTPConnection("localhost", timeout=5)
     c.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     c.sock.settimeout(5)
     c.sock.connect(path)
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method})
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
     c.request("POST", "/mcp", body=body, headers={"Content-Type": "application/json"})
     r = c.getresponse()
     data = r.read()
@@ -112,6 +114,18 @@ try:
             sys.exit("the server on the socket is not solo: it has emacs_list")
         if any("emacs" in t.get("inputSchema", {}).get("properties", {}) for t in tools):
             sys.exit("the server on the socket is not solo: tools take an emacs argument")
+        # It runs as you, and it loaded the profile's init and no other.
+        uid, init = sys.argv[3], sys.argv[4].rstrip("/")
+        said = post("tools/call", {"name": "eval", "arguments": {"code":
+            '(format "%d\\n%s" (user-real-uid) (or user-init-file ""))'}})
+        got_uid, _, got_init = said["result"]["content"][0]["text"].partition("\n")
+        got_init = got_init.split("\n")[0]
+        if got_uid.strip('"') != uid:
+            sys.exit("its Emacs runs as uid %s, not %s" % (got_uid.strip('"'), uid))
+        has_init = any(os.path.exists(os.path.join(init, f)) for f in ("init.el", "early-init.el"))
+        loaded = os.path.dirname(os.path.realpath(os.path.expanduser(got_init.strip('"')))) if got_init.strip('"') else ""
+        if has_init and os.path.realpath(init) != loaded:
+            sys.exit("its Emacs did not load the profile's init directory (it looked for %s)" % (got_init.strip('"') or "none"))
 except SystemExit:
     raise
 except Exception:
@@ -292,9 +306,13 @@ do_start() {
     done
 
     # ---- the sandbox's command line
-    local uid inside_run
-    uid=$(id -u); inside_run=/run/user/$uid
-    local -a cmd=(bwrap --unshare-all --die-with-parent --clearenv)
+    local uid gid user inside_run
+    uid=$(id -u); gid=$(id -g); user=$(id -un); inside_run=/run/user/$uid
+    # The sandbox runs as you, by number.  Under pasta this script's own
+    # uid is 0 (pasta's namespace), and an Emacs that cannot find its user
+    # in /etc/passwd ignores its init directory without a word.
+    local -a cmd=(bwrap --unshare-all --unshare-user --uid "$uid" --gid "$gid"
+                  --die-with-parent --clearenv)
     if [ "$network" = open ]; then
         # The namespace is pasta's (below), made before bwrap runs; bwrap
         # keeps it instead of making an empty one.
@@ -324,7 +342,7 @@ do_start() {
     cmd+=(--chdir "$home"
           --setenv HOME "$home" --setenv PATH /usr/bin --setenv LANG "${LANG:-C.UTF-8}"
           --setenv TERM tmux-256color --setenv XDG_RUNTIME_DIR "$inside_run"
-          --setenv USER "$(id -un)" --setenv LOGNAME "$(id -un)"
+          --setenv USER "$user" --setenv LOGNAME "$user"
           --setenv EMACSNATIVELOADPATH "$home/.cache/eln-cache/"
           --setenv EMACS_OS_MCP_PROFILE "$name"
           --setenv EMACS_OS_MCP_SOLO_SOCKET "$inside_run/emacs-os-mcp/mcp.sock")
@@ -364,8 +382,8 @@ do_start() {
     mkdir -p "$dir/s" || fail "cannot make $dir/s"
     chmod 700 "$base" "$dir" "$dir/s"
     rm -f "$dir/descriptor.json" "$dir/s/mcp.sock"
-    printf '%s:x:%s:%s:%s:%s:/bin/sh\n' "$(id -un)" "$uid" "$(id -g)" "$(id -un)" "$home" >"$dir/passwd"
-    printf '%s:x:%s:\n' "$(id -gn)" "$(id -g)" >"$dir/group"
+    printf '%s:x:%s:%s:%s:%s:/bin/sh\n' "$user" "$uid" "$gid" "$user" "$home" >"$dir/passwd"
+    printf '%s:x:%s:\n' "$(id -gn)" "$gid" >"$dir/group"
     if [ "$network" = open ]; then
         echo "nameserver 192.0.2.53" >"$dir/resolv.conf"
         echo "127.0.0.1 localhost" >"$dir/hosts"
@@ -373,7 +391,7 @@ do_start() {
     fi
     tm has-session -t "=$name" 2>/dev/null && tm kill-session -t "=$name"
     local quoted
-    quoted=$(printf '%q ' "$self" supervise "$name" "$network" "${cmd[@]}")
+    quoted=$(printf '%q ' "$self" supervise "$name" "$network" "$uid" "$init" "${cmd[@]}")
     tm new-session -d -s "$name" -x 200 -y 50 "$quoted" || fail "tmux did not start"
     for i in $(seq 1 100); do
         [ -f "$dir/descriptor.json" ] && { echo "$name: up ($socket)"; exit 0; }
@@ -388,9 +406,9 @@ do_start() {
 # ----------------------------------------------------------- supervise
 # Runs in the tmux pane, as the sandbox's parent: start it, write the
 # descriptor once it answers and is alone, remove the descriptor when it
-# ends.  Arguments: NAME NETWORK COMMAND...
+# ends.  Arguments: NAME NETWORK UID INIT-DIRECTORY COMMAND...
 do_supervise() {
-    local name=$1 network=$2; shift 2
+    local name=$1 network=$2 uid=$3 init=$4; shift 4
     local dir=$base/$name socket=$base/$name/s/mcp.sock pid child i ok=0
     rm -f "$dir/why"
     # A background job's input is /dev/null unless it is given another:
@@ -406,7 +424,7 @@ do_supervise() {
             sleep 0.2
         done
         [ $ok -eq 1 ] || { echo "its socket never answered" >"$dir/why"; kill "$pid"; exit 0; }
-        why=$(ask_socket "$socket" solo 2>&1) || { echo "${why:-it is not solo}" >"$dir/why"; kill "$pid"; exit 0; }
+        why=$(ask_socket "$socket" solo "$uid" "$init" 2>&1) || { echo "${why:-it is not solo}" >"$dir/why"; kill "$pid"; exit 0; }
         # The sandbox must be in a network namespace that is not the host's.
         child=$(pgrep -P "$pid" | head -n 1)
         if [ -z "$child" ] || [ "$(readlink "/proc/$child/ns/net" 2>/dev/null)" = "$(readlink /proc/self/ns/net)" ] \
@@ -432,6 +450,6 @@ case $action in
     stop)      [ $# -eq 1 ] || usage; do_stop "$1" ;;
     show)      [ $# -eq 1 ] || usage; do_show "$1" ;;
     status)    do_status "$@" ;;
-    supervise) [ $# -ge 3 ] || usage; do_supervise "$@" ;;
+    supervise) [ $# -ge 5 ] || usage; do_supervise "$@" ;;
     *) usage ;;
 esac
