@@ -234,7 +234,12 @@ for a notification), then the server closes. A client must not
 half-close the connection after sending (that reads as a client that
 hung up, and the request is dropped), and should send messages in
 parallel, one connection each: a call can take up to 55 seconds, and a
-cancellation or the answer to a prompt has to get in meanwhile. MCP
+cancellation or the answer to a prompt has to get in meanwhile. At
+most 32 connections wait for an answer at once (a connection counts
+until its answer is sent, not until the client closes it), and up to
+32 connects wait in the queue while Emacs is busy. A connect beyond
+that is closed, or, when it does not wait, refused at once (EAGAIN):
+that means busy, so try again within your deadline. MCP
 clients speak HTTP over TCP or stdio, so a client needs a small stdio
 bridge that keeps these rules; `tools/mcp-test.py` is a reference for
 the wire:

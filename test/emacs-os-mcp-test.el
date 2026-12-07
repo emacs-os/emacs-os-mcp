@@ -490,6 +490,61 @@ The TCP port of the same Emacs still refuses a request without one."
                      "400"))
       (should (equal (status "garbage\r\n\r\n") "400")))))
 
+(defconst eomcp-test--ping-bytes
+  (let ((body "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+    (format "POST /mcp HTTP/1.1\r\nContent-Length: %d\r\n\r\n%s" (length body) body))
+  "A whole ping request, as a client sends it.")
+
+(ert-deftest eomcp-socket-takes-a-burst-of-connects-while-busy ()
+  "Connects made while Emacs is busy wait in the queue, up to the cap.
+A client that connects without waiting is refused at once (EAGAIN)
+when the queue is full, so the queue holds as many as the cap allows."
+  (skip-unless (executable-find "python3"))
+  (eomcp-test--with-socket (file)
+    (emacs-os-mcp-http-start-local file)
+    ;; `call-process' keeps this Emacs from accepting anything meanwhile.
+    (should (equal "0\n"
+                   (with-output-to-string
+                     (call-process
+                      "python3" nil standard-output nil "-c"
+                      "import socket, sys
+held, refused = [], 0
+for _ in range(int(sys.argv[2])):
+    s = socket.socket(socket.AF_UNIX); s.setblocking(False)
+    try: s.connect(sys.argv[1]); held.append(s)
+    except BlockingIOError: refused += 1
+print(refused)" file (number-to-string emacs-os-mcp-http--max-connections)))))))
+
+(ert-deftest eomcp-socket-answered-connections-free-their-place ()
+  "A connection counts toward the cap only until it has its answer.
+A client at the cap that keeps its answered connections open a moment
+must not lose its next message."
+  (skip-unless (executable-find "python3"))
+  (eomcp-test--with-socket (file)
+    (emacs-os-mcp-http-start-local file)
+    (let* ((out "")
+           (proc (make-process
+                  :name "eomcp-test-cap" :noquery t :connection-type 'pipe
+                  :command (list "python3" "-c" "import socket, sys
+def ask():
+    s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
+    s.sendall(sys.argv[3].encode()); return s
+def answer(s):
+    got = b''
+    while not got.endswith(b'}'):
+        chunk = s.recv(65536)
+        if not chunk: break
+        got += chunk
+    return got
+held = [ask() for _ in range(int(sys.argv[2]))]
+ok = sum(b' 200 ' in answer(s) for s in held)
+last = ask()
+print(ok, b' 200 ' in answer(last))" file (number-to-string emacs-os-mcp-http--max-connections)
+                                 eomcp-test--ping-bytes)
+                  :filter (lambda (_p s) (setq out (concat out s))))))
+      (eomcp-test--wait-until (lambda () (not (process-live-p proc))))
+      (should (equal out (format "%d True\n" emacs-os-mcp-http--max-connections))))))
+
 (ert-deftest eomcp-socket-directory-open-to-others-is-refused ()
   "No socket is made in a directory that others can enter."
   (eomcp-test--with-socket (file)

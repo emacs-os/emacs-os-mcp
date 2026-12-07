@@ -404,8 +404,12 @@ needed, `malformed' or `too-large' when the request must be refused."
     (process-put client :emacs-os-mcp-client t)
     (when (and (processp server) (process-get server :emacs-os-mcp-local))
       (process-put client :emacs-os-mcp-local t))
+    ;; A connection counts until it has its answer, not until the client
+    ;; closes it: a client at the cap opens its next connection as soon as
+    ;; an answer arrives, before its close of the old one reaches us.
     (if (> (cl-count-if (lambda (p) (and (emacs-os-mcp-http--client-p p)
-                                         (process-live-p p)))
+                                         (process-live-p p)
+                                         (not (process-get p :closed))))
                         (process-list))
            emacs-os-mcp-http--max-connections)
         (delete-process client)
@@ -428,7 +432,7 @@ Return the listening process; `process-contact' with :service gives
 the port.  Signal `file-error' if the port is taken."
   (let ((proc (make-network-process
                :name "emacs-os-mcp"
-               :server t
+               :server emacs-os-mcp-http--max-connections
                :host "127.0.0.1"
                :service port
                :family 'ipv4
@@ -488,7 +492,11 @@ answers on it.  Return the listening process."
     (let ((proc (with-file-modes #o600
                   (make-network-process
                    :name "emacs-os-mcp"
-                   :server t
+                   ;; The queue of connections not yet accepted (the
+                   ;; backlog; Emacs's default is 5) holds a burst up to
+                   ;; the cap: a connect that does not wait is refused
+                   ;; at once when the queue is full.
+                   :server emacs-os-mcp-http--max-connections
                    :family 'local
                    :service file
                    :coding 'binary
