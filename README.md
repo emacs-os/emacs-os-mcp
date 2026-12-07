@@ -338,7 +338,9 @@ sandboxed Emacs draws in a tmux that the launcher runs with
 `tools/profile-tmux.conf`: no clipboard, no escape sequences passed
 through, no keys of tmux's own, and a red line across the top that says
 `SANDBOX: mail`. tmux draws that line, so nothing inside can paint over
-it. It is never shown in a terminal inside your Emacs (the launcher
+it. Tested: text a sandboxed program writes reaches your terminal; a
+clipboard set or read, a link with a hidden target and a window title
+of its choosing do not. It is never shown in a terminal inside your Emacs (the launcher
 refuses where `INSIDE_EMACS` is set): its screen would be one of your
 buffers.
 

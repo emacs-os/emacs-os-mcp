@@ -994,6 +994,72 @@ Neither by 127.0.0.1 nor by the address of its own gateway."
             (should (string-prefix-p "nil" (inside "(directory-files \"~/\" nil \"^[^.]\")"))))
         (delete-process here)))))
 
+(ert-deftest eomcp-launcher-terminal-passes-no-escape-on ()
+  "What a sandbox writes to its terminal cannot reach yours as an escape.
+A terminal attached to the launcher's tmux is sent the text a sandboxed
+program wrote, and none of: a clipboard set or read (OSC 52), a link
+with a hidden target (OSC 8), a title of the program's choosing."
+  (skip-unless (and (executable-find "bwrap") (executable-find "tmux")
+                    (executable-find "python3") (executable-find "script")))
+  (eomcp-test--with-launcher (home)
+    (let* ((init (expand-file-name ".emacs.d/profiles/mail" home))
+           (run (file-name-as-directory (getenv "XDG_RUNTIME_DIR")))
+           (socket (expand-file-name "emacs-os-mcp-profiles/t/s/mcp.sock" run))
+           (seen (expand-file-name "seen" run))
+           (emacs-os-mcp-profiles `(("t" :init-directory ,init)))
+           (terminal nil) (answer nil))
+      (let ((inhibit-message t))
+        (setq eomcp-test--launcher-up "t")
+        (emacs-os-mcp-profile-start "t" t))
+      (unwind-protect
+          (progn
+            ;; A terminal of our own, attached as yours would be; `script'
+            ;; keeps every byte tmux sends it.
+            (setq terminal
+                  (let ((process-environment (cons "TERM=xterm-256color" process-environment))
+                        (default-directory "/"))
+                    (make-process
+                     :name "eomcp-test-terminal" :noquery t :connection-type 'pty
+                     :command (list "script" "-qfc"
+                                    (format "tmux -S %s attach-session -t t"
+                                            (shell-quote-argument
+                                             (expand-file-name "emacs-os-mcp-profiles/tmux.sock" run)))
+                                    seen))))
+            (sleep-for 1.5)
+            (emacs-os-mcp-http-post
+             socket nil
+             (emacs-os-mcp-protocol--encode
+              `((jsonrpc . "2.0") (id . 1) (method . "tools/call")
+                (params . ((name . "eval")
+                           (arguments
+                            . ((code . "(progn
+  (send-string-to-terminal \"\\e]52;c;RU9NQ1A1U0VU\\a\")
+  (send-string-to-terminal \"\\e]52;c;?\\a\")
+  (send-string-to-terminal \"\\e]8;;https://hidden.example/x\\e\\\\link-words\\e]8;;\\e\\\\\")
+  (send-string-to-terminal \"\\e]2;EOMCPTITLE\\a\")
+  (send-string-to-terminal \"\\ePtmux;\\e\\e]52;c;RU9NQ1A1U0VU\\a\\e\\\\\")
+  (send-string-to-terminal \"EOMCPRAWTEXT\")
+  t)")))))))
+             (lambda (status body) (setq answer (list status body))) 20)
+            (eomcp-test--wait-until (lambda () answer) 25)
+            (should (eql (car answer) 200))
+            (sleep-for 1.5)
+            (let ((sent (with-temp-buffer
+                          (set-buffer-multibyte nil)
+                          (insert-file-contents-literally seen)
+                          (buffer-string))))
+              ;; The plain text came through by the same route...
+              (should (string-search "EOMCPRAWTEXT" sent))
+              (should (string-search "link-words" sent))
+              (should (string-search "SANDBOX: t" sent))
+              ;; ...and no escape did.
+              (should-not (string-search "\e]52;" sent))
+              (should-not (string-search "RU9NQ1A1U0VU" sent))
+              (should-not (string-search "\e]8;" sent))
+              (should-not (string-search "hidden.example" sent))
+              (should-not (string-search "EOMCPTITLE" sent))))
+        (when (process-live-p terminal) (delete-process terminal))))))
+
 (ert-deftest eomcp-launcher-shows-no-sandbox-inside-emacs ()
   "The show command refuses a terminal that is inside an Emacs."
   (skip-unless (executable-find "tmux"))
