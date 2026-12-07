@@ -100,7 +100,7 @@ Clients have one entry, the front-door URL (`emacs-os-mcp-port`, 8731). Decision
 ## Development Notes
 
 - Emacs 30.1+ is required. Screenshots (`x-export-frames`) need a cairo build and a graphical frame.
-- The user loads the package with Elpaca straight from a checkout (`:ensure (:repo ...)` in `~/.emacs.d/modules/init-ai.el`), so edits are live after a reload or restart.
+- The user loads the package with Elpaca straight from a checkout (`:ensure (:repo ...)` in `~/.emacs.d/modules/init-ai.el`), but Elpaca's build directory holds byte-compiled copies and a symlink per file made at build time: after a change, and always after adding a file, run `M-x elpaca-rebuild` `emacs-os-mcp` in that Emacs, or a restart loads the old code. To land a change without a restart, load the changed `.el` files from the checkout and turn `emacs-os-mcp-mode` off and on from a timer.
 - **Never test against the user's running Emacs, and never use `emacsclient`.** Start a disposable `emacs -Q -nw` in tmux with the server on a spare port and a token file in a temp dir:
 
   ```sh
