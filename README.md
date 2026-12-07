@@ -253,7 +253,8 @@ python3 tools/mcp-test.py unix:/run/user/1000/emacs-os-mcp-profiles/mail/s/mcp.s
 A *profile* is an Emacs in a sandbox, for an agent that must not have
 your account: one that reads your mail, or one that browses the web.
 It serves solo on a unix socket (above) and nothing of yours is in it
-but what you name. The sandbox is [bubblewrap](https://github.com/containers/bubblewrap);
+but what you name. The sandbox is [bubblewrap](https://github.com/containers/bubblewrap)
+on Linux and Seatbelt (`sandbox-exec`) on macOS (see "On macOS" below);
 the launcher is `tools/emacs-os-mcp-profile`, and from Emacs:
 
 | Command | What it does |
@@ -310,6 +311,39 @@ display, no D-Bus, no agent sockets.
   answers from outside the sandbox, does not answer inside it. Such a
   profile gets no data bind at all.
 
+**On macOS.** The launcher uses Seatbelt instead, with the same setting,
+commands, layout and descriptor. Seatbelt cannot move a place, so the
+sandbox differs where it must:
+
+- Everything is denied but what is named: the init directory, the
+  packages and this package read-only; the system and the Emacs you
+  installed (Homebrew's, or an Emacs.app) read-only; its own home and
+  your writable binds read-write; its one socket to serve on. Of the
+  directories above those, only the names on the way down can be looked
+  at (and the names at the top, `/`, which Emacs reads as it starts). It
+  sees no other process and can signal none.
+- Its home is a real directory of the profile's own, beside its socket,
+  made empty at each start and removed at stop (it is on disk, not in
+  memory). A bind is a link in that home to the real place (`~/Mail` to
+  your store), and the rules are on the real place, so a link changed
+  inside gains nothing.
+- `:network none` is the only network: Seatbelt can deny a program the
+  network, but it cannot let it reach the web while keeping your LAN and
+  tailnet out, so `:network open` is refused there until a proxy outside
+  the sandbox does that. `:overlay` is refused too.
+- Without `XDG_RUNTIME_DIR` the layout is in your per-user temporary
+  directory (`getconf DARWIN_USER_TEMP_DIR`, resolved), emptied at each
+  boot. macOS deletes files there that nobody touched for three days, so
+  a profile idle that long can lose its descriptor and read as down.
+- It needs `sandbox-exec` (part of macOS), tmux and python3. Showing a
+  profile opens a Terminal window that runs only the show command;
+  `emacs-os-mcp-profile-terminal` can name another terminal.
+- A macOS CI job starts a real profile and checks that the store is
+  read-only, the outbox writable, your files, this machine's ports, the
+  internet, your sockets, your processes and the clipboard out of reach,
+  and that a hard link does not make the store writable. What it has not
+  shown is refused rather than run.
+
 **Two templates.** A template is these rules; the values are yours.
 Each has one sentence that says what it can reach, for any program that
 lists profiles to you:
@@ -354,7 +388,8 @@ names the value:
   `emacs-os-mcp-profile-mixed` (the launcher's `--mixed`);
 - a kernel that lets a program type into its own terminal, or whose
   Landlock is too old to keep other sandboxed agents off a socket that
-  asks for no token;
+  asks for no token (Linux);
+- on macOS, an open network and an overlay (above);
 - a network that is this machine's own: a profile has no network, or a
   network namespace of its own.
 
@@ -376,8 +411,11 @@ $XDG_RUNTIME_DIR/emacs-os-mcp-profiles/NAME/descriptor.json
 $XDG_RUNTIME_DIR/emacs-os-mcp-profiles/NAME/s/mcp.sock
 ```
 
-`descriptor.json` is written once the socket answers and the launcher
-has seen from outside that the Emacs is solo and not in your network; it
+(on macOS without `XDG_RUNTIME_DIR`, the same under the per-user
+temporary directory). `descriptor.json` is written once the socket
+answers and the launcher has seen from outside that the Emacs is solo,
+not in your network (Linux) or in a sandbox (macOS), and cannot read a
+file of the launcher's beside its socket; it
 is removed when the Emacs ends. Its keys are `version` (1), `profile`,
 `socket`, `pid` (the sandbox's top process, as your system numbers it),
 `started` (seconds since 1970), `network` and `frame`. Only `s/` is
@@ -397,8 +435,8 @@ visible inside the sandbox.
   from a sandboxed Emacs's window.
 - Nothing in a sandbox needs your password or passphrase. Never type one
   into such a window, whatever it shows.
-- Linux only: it needs bubblewrap, tmux, python3 and unprivileged user
-  namespaces.
+- On Linux it needs bubblewrap, tmux, python3 and unprivileged user
+  namespaces; on macOS, tmux and python3.
 
 ## Private buffers
 
