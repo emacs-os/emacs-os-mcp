@@ -405,7 +405,10 @@ A package can tell that this Emacs honors the mark with
 This guards against reading by accident and is not a boundary: `eval`,
 `run_command` and `send_keys` still reach every buffer. It covers a
 buffer's text only; the echo area, prompts, frame titles and messages
-are reported whatever the mark says, so keep such text out of those.
+are reported whatever the mark says, and so are the marked buffer's
+name and its major mode's name (`state`, `buffer_list`, `emacs_list`
+and the window events), so keep such text out of those. Its header
+line and mode line are not reported.
 
 ## Tools
 
