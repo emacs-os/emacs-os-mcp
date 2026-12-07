@@ -332,7 +332,7 @@ SB
 (allow file-read*
   (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
   (subpath "/usr/bin") (subpath "/bin") (subpath "/private/var/db/timezone")
-  (literal "/private/etc/localtime")
+  (literal "/private/etc/localtime") (literal "/")
   (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random")
   (literal "/dev/urandom") (literal "/dev/dtracehelper"))
 
@@ -374,7 +374,8 @@ SB
   (sysctl-name "kern.boottime") (sysctl-name "kern.argmax")
   (sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.usrstack64")
   (sysctl-name "kern.secure_kernel") (sysctl-name "sysctl.proc_translated")
-  (sysctl-name "vm.footprint_suspend"))
+  (sysctl-name "vm.footprint_suspend") (sysctl-name "kern.bootargs")
+  (sysctl-name "security.mac.lockdown_mode_state"))
 
 ; The system services a terminal Emacs needs: looking its user up, the
 ; time zone's change notices, the log.  No pasteboard, no window server.
@@ -678,6 +679,8 @@ do_supervise() {
         tty=$(tty)
         case $tty in /dev/ttys[0-9]*) ;; *) echo "its pane's terminal is \"$tty\", not a pseudo-terminal" >"$dir/why"; exit 1 ;; esac
         sed "s|@TTY@|$tty|g" "$dir/seatbelt.sb.in" >"$dir/seatbelt.sb" || exit 1
+        # It starts in its own home (bwrap's --chdir on Linux).
+        cd "$dir/home" || exit 1
     fi
     # A background job's input is /dev/null unless it is given another:
     # hand the sandbox this pane's terminal.

@@ -114,6 +114,10 @@ def diagnose(base, start):
     except ProcessLookupError:
         pass
     text = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Z0-9]|\x1b[=>]", b"", out)
+    batch = line.replace(" -nw ", " --batch ", 1).split(" --eval ")[0] + \
+        " --eval '(princ \"alive inside\")'"
+    b = subprocess.run(["bash", "-c", batch], capture_output=True, text=True, timeout=60)
+    print("---- the same Emacs in batch mode: exit %d\n%s%s" % (b.returncode, b.stdout, b.stderr))
     print("---- what it printed on its terminal\n"
           + text.decode("utf-8", "replace")[-3000:])
     print("---- the sandbox's denials")
