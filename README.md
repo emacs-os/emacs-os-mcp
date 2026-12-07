@@ -342,6 +342,11 @@ names the value:
 - data kept under a dot directory of your home or under `/tmp`, where
   other sandboxed agents can read;
 - a bind whose place does not exist (it creates nothing for you);
+- a bind of a directory marked never to be bound: one that holds a file
+  named `.emacs-os-mcp-no-bind`, a place inside it, or a directory that
+  holds it up to 4 levels down. Put the mark in a directory of yours
+  that a sandbox must never see (a mail review screen's holding
+  directory, say);
 - a profile that holds data while one with a network is up, or the
   other way round: two sandboxed Emacsen on one machine can signal each
   other, so that pair could carry your data to the web. Any other

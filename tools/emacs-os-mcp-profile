@@ -208,6 +208,25 @@ refuse_place() {
         case "$p/" in "$home/$s"/*) refuse "$what $p is, or is in, a secret place (~/$s)" ;; esac
         case "$home/$s/" in "$p"/*) refuse "$what $p holds a secret place (~/$s)" ;; esac
     done
+    refuse_marked "$p" "$what"
+}
+
+# A directory holding a file of this name is never bound into a sandbox:
+# its owner says so (the send-review screen's holding directory is one).
+# Refused: such a directory, a place inside one, and a directory that
+# holds one up to 4 levels down.
+NO_BIND=.emacs-os-mcp-no-bind
+refuse_marked() {
+    local p=$1 what=$2 d=$1 found
+    while :; do
+        [ ! -e "$d/$NO_BIND" ] || refuse "$what $p is, or is in, $d, which is marked never to be bound into a sandbox ($NO_BIND)"
+        [ "$d" != / ] || break
+        d=$(dirname "$d")
+    done
+    if [ -d "$p" ]; then
+        found=$(find "$p" -mindepth 2 -maxdepth 5 -name "$NO_BIND" -print -quit 2>/dev/null)
+        [ -z "$found" ] || refuse "$what $p holds $(dirname "$found"), which is marked never to be bound into a sandbox ($NO_BIND)"
+    fi
 }
 
 # Refuse a data bind's HOST ($1) by where it is.

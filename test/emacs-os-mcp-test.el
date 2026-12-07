@@ -921,6 +921,19 @@ Return nil if it refused nothing."
                  "--read-only" (expand-file-name "store" home) "/etc/x")
         (refused "\\.\\." "mail" "--init-directory" init
                  "--read-only" (expand-file-name "store" home) "~/a/../../x")
+        ;; A directory its owner marked is never bound: not it, not a place
+        ;; in it, not a directory that holds it a few levels down.
+        (let ((held (expand-file-name "drafts/a/b/review" home)))
+          (make-directory (expand-file-name "inner" held) t)
+          (write-region "" nil (expand-file-name ".emacs-os-mcp-no-bind" held) nil 'silent)
+          (refused "marked never to be bound" "mail" "--init-directory" init
+                   "--writable" held "~/r")
+          (refused "marked never to be bound" "mail" "--init-directory" init
+                   "--read-only" (expand-file-name "inner" held) "~/r")
+          (refused "holds .*review, which is marked" "mail" "--init-directory" init
+                   "--read-only" (expand-file-name "drafts" home) "~/r")
+          (should-not (eomcp-test--refusal "start" "mail" "--init-directory" init
+                                           "--read-only" (expand-file-name "store" home) "~/Mail")))
         (refused "not a network" "browse" "--init-directory" init "--network" "host")
         (refused "not an option" "mail" "--init-directory" init "--frame" "wayland")))))
 
