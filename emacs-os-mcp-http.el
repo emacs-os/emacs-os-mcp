@@ -426,8 +426,13 @@ needed, `malformed' or `too-large' when the request must be refused."
     (process-put proc :data nil)
     (process-put proc :parts nil)))
 
-(defun emacs-os-mcp-http-listen (port)
+(defun emacs-os-mcp-http--hang-up (_server client _message)
+  "Close CLIENT at once: it reached a listener that only holds its port."
+  (when (processp client) (delete-process client)))
+
+(defun emacs-os-mcp-http-listen (port &optional hold)
   "Also listen on 127.0.0.1:PORT (0 picks a free port).
+With HOLD, only hold the port: every connection is closed unread.
 Return the listening process; `process-contact' with :service gives
 the port.  Signal `file-error' if the port is taken."
   (let ((proc (make-network-process
@@ -438,9 +443,10 @@ the port.  Signal `file-error' if the port is taken."
                :family 'ipv4
                :coding 'binary
                :noquery t
-               :filter #'emacs-os-mcp-http--filter
-               :sentinel #'emacs-os-mcp-http--sentinel
-               :log #'emacs-os-mcp-http--accept)))
+               :filter (if hold #'ignore #'emacs-os-mcp-http--filter)
+               :sentinel (if hold #'ignore #'emacs-os-mcp-http--sentinel)
+               :log (if hold #'emacs-os-mcp-http--hang-up
+                      #'emacs-os-mcp-http--accept))))
     (setq emacs-os-mcp-http--servers
           (append emacs-os-mcp-http--servers (list proc)))
     proc))
@@ -470,14 +476,16 @@ the port.  Signal `file-error' if the port is taken."
       (error "The socket's directory %s must be yours and mode 700 (chmod 700 it)"
              dir))))
 
-(defun emacs-os-mcp-http-listen-local (file)
+(defun emacs-os-mcp-http-listen-local (file &optional token take)
   "Also listen on the unix socket FILE, where no token is asked for.
+With TOKEN non-nil, the bearer token is asked for there as on a port.
 The file's permissions are the check: FILE gets mode 600, in a
 directory that is yours with mode 700 (made if missing).  A socket
-left there by a dead Emacs is replaced.  Signal an error if the
-directory is open to others, if FILE's name is too long for a socket,
-if FILE is something other than a socket, or if a live process
-answers on it.  Return the listening process."
+left there by a dead Emacs is replaced, and with TAKE a live one too
+\(the caller holds what makes the name its own).  Signal an error if
+the directory is open to others, if FILE's name is too long for a
+socket, if FILE is something other than a socket, or if a live
+process answers on it.  Return the listening process."
   (let ((file (expand-file-name file)))
     (when (> (string-bytes file) emacs-os-mcp-http--max-socket-name)
       (error "Socket name too long (%d bytes, at most %d): %s"
@@ -486,7 +494,7 @@ answers on it.  Return the listening process."
     (when (file-attributes file)
       (cond ((not (emacs-os-mcp-http--socket-p file))
              (error "Not a socket, so not replaced: %s" file))
-            ((emacs-os-mcp-http--socket-answers-p file)
+            ((and (not take) (emacs-os-mcp-http--socket-answers-p file))
              (error "Another process already answers on %s" file))
             (t (delete-file file))))
     (let ((proc (with-file-modes #o600
@@ -504,7 +512,8 @@ answers on it.  Return the listening process."
                    :filter #'emacs-os-mcp-http--filter
                    :sentinel #'emacs-os-mcp-http--sentinel
                    :log #'emacs-os-mcp-http--accept))))
-      (process-put proc :emacs-os-mcp-local file)
+      (process-put proc :emacs-os-mcp-file file)
+      (unless token (process-put proc :emacs-os-mcp-local t))
       (set-file-modes file #o600)
       (setq emacs-os-mcp-http--servers
             (append emacs-os-mcp-http--servers (list proc)))
@@ -516,7 +525,7 @@ answers on it.  Return the listening process."
   "Stop the listener PROC; connections it accepted are left alone.
 A unix socket's file is removed with it."
   (setq emacs-os-mcp-http--servers (delq proc emacs-os-mcp-http--servers))
-  (let ((file (process-get proc :emacs-os-mcp-local))
+  (let ((file (process-get proc :emacs-os-mcp-file))
         (live (process-live-p proc)))
     (when live (delete-process proc))
     ;; Only while it was ours: a dead listener's name may be another's now.
@@ -534,7 +543,7 @@ PORT 0 picks a free port.  Return the port."
 See `emacs-os-mcp-http-listen-local'.  Return FILE, expanded."
   (emacs-os-mcp-http-stop)
   (setq emacs-os-mcp-http--token nil)
-  (process-get (emacs-os-mcp-http-listen-local file) :emacs-os-mcp-local))
+  (process-get (emacs-os-mcp-http-listen-local file) :emacs-os-mcp-file))
 
 (defun emacs-os-mcp-http-stop ()
   "Stop every listener and drop pending requests."

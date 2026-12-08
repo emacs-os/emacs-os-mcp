@@ -336,6 +336,113 @@ Deferred answers are waited for."
               (should (string-match-p "did not answer" (eomcp-test--texts r)))))
         (delete-process mute)))))
 
+;;; Sockets of the user's own Emacsen
+
+(ert-deftest eomcp-own-sockets-ask-for-the-token ()
+  "Each Emacs and its front door answer on sockets, with the token asked."
+  (eomcp-test--with-instance (door)
+    (should (eomcp-test--start door))
+    (let ((own emacs-os-mcp-registry--socket)
+          (front (emacs-os-mcp-registry-door-socket))
+          (token (emacs-os-mcp-token)))
+      (should (equal (alist-get 'socket (emacs-os-mcp-registry--read
+                                         (emacs-os-mcp-registry--file "main")))
+                     own))
+      (dolist (file (list own front))
+        (should (= (file-modes file) #o600))
+        (should (eql (car (eomcp-test--post file nil "ping")) 401))
+        (should (eql (car (eomcp-test--post file "wrong" "ping")) 401))
+        (should (eql (car (eomcp-test--post file token "ping")) 200))))
+    ;; Stopping takes both sockets away.
+    (let ((own emacs-os-mcp-registry--socket))
+      (emacs-os-mcp-registry-stop)
+      (should-not (file-exists-p own))
+      (should-not (file-exists-p (emacs-os-mcp-registry-door-socket))))))
+
+(ert-deftest eomcp-forward-goes-over-the-socket ()
+  "A call for an instance with a socket goes there, not to a port."
+  (eomcp-test--with-instance (door)
+    (eomcp-test--start door)
+    (emacs-os-mcp-registry--write
+     (emacs-os-mcp-registry--file "other")
+     `((name . "other") (pid . ,(emacs-pid)) (port . nil)
+       (socket . ,emacs-os-mcp-registry--socket) (door . 0) (front . :json-false)
+       (started . ,(float-time)) (emacs_version . ,emacs-version)))
+    (let ((r (eomcp-test--call "echo" '((text . "far") (emacs . "other")))))
+      (should-not (eomcp-test--error-p r))
+      (should (equal (eomcp-test--texts r) "echo: far (over http)")))))
+
+(ert-deftest eomcp-without-tcp-no-port-answers ()
+  "With emacs-os-mcp-tcp nil the door port is a lock and answers nothing."
+  (eomcp-test--with-instance (door)
+    (let ((emacs-os-mcp-tcp nil))
+      (should (eomcp-test--start door))
+      (should-not emacs-os-mcp-registry--port)
+      (should-not (alist-get 'port (emacs-os-mcp-registry--read
+                                    (emacs-os-mcp-registry--file "main"))))
+      ;; Held: nobody else can bind it, and nothing is said there.
+      (should-error (eomcp-test--hold-port door) :type 'file-error)
+      (should-not (car (eomcp-test--post door (emacs-os-mcp-token) "ping")))
+      (should (eql (car (eomcp-test--post (emacs-os-mcp-registry-door-socket)
+                                          (emacs-os-mcp-token) "ping"))
+                   200))
+      ;; Another Emacs reaches it on its socket alone.
+      (emacs-os-mcp-registry--write
+       (emacs-os-mcp-registry--file "far")
+       `((name . "far") (pid . ,(emacs-pid)) (port . nil)
+         (socket . ,emacs-os-mcp-registry--socket) (door . 0) (front . :json-false)
+         (started . ,(float-time)) (emacs_version . ,emacs-version)))
+      (should-not (eomcp-test--error-p
+                   (eomcp-test--call "echo" '((text . "x") (emacs . "far"))))))))
+
+(ert-deftest eomcp-front-door-socket-follows-the-port ()
+  "The Emacs that takes the front-door port takes its socket too."
+  (eomcp-test--with-instance (door)
+    (let ((front (eomcp-test--hold-port door)))
+      (unwind-protect
+          (progn
+            (should-not (eomcp-test--start door))
+            (should-not (file-exists-p (emacs-os-mcp-registry-door-socket)))
+            (delete-process front)
+            (emacs-os-mcp-registry--tick)
+            (should (emacs-os-mcp-registry-front-p))
+            (should (eql (car (eomcp-test--post (emacs-os-mcp-registry-door-socket)
+                                                (emacs-os-mcp-token) "ping"))
+                         200)))
+        (when (process-live-p front) (delete-process front))))))
+
+(ert-deftest eomcp-bridge-passes-stdio-to-the-socket ()
+  "The bridge answers requests, says nothing to notifications, keeps order."
+  (skip-unless (executable-find "python3"))
+  (eomcp-test--with-instance (door)
+    (eomcp-test--start door)
+    (let* ((out "")
+           (command (let ((emacs-os-mcp-port door)) (emacs-os-mcp-bridge-command)))
+           (bridge (make-process :name "eomcp-test-bridge" :command command
+                                 :connection-type 'pipe :noquery t
+                                 :filter (lambda (_p s) (setq out (concat out s))))))
+      (unwind-protect
+          (progn
+            (should (equal (nth 2 command) (emacs-os-mcp-registry-door-socket)))
+            (process-send-string
+             bridge (concat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+                            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"via bridge\"}}}\n"))
+            (should (eomcp-test--wait-until
+                     (lambda () (= 2 (cl-count ?\n out))) 15))
+            (let ((answers (mapcar #'emacs-os-mcp-protocol-parse
+                                   (split-string out "\n" t))))
+              (should (equal (sort (mapcar (lambda (a) (alist-get 'id a)) answers) #'<)
+                             '(1 2)))
+              (should (string-search "via bridge" out)))
+            ;; A wrong token is said so, as an answer to the request.
+            (write-region "wrong" nil emacs-os-mcp-token-file nil 'silent)
+            (setq out "")
+            (process-send-string bridge "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n")
+            (should (eomcp-test--wait-until (lambda () (string-search "\n" out)) 15))
+            (should (string-search "refused the token" out)))
+        (delete-process bridge)))))
+
 ;;; Front door and failover
 
 (ert-deftest eomcp-failover-takes-the-free-front-door ()
@@ -904,6 +1011,25 @@ token, and no token stays behind in the Emacs directory."
           (should (equal (alist-get 'type entry) "http"))
           (should-not (alist-get 'headers entry))
           (should (string-search emacs-os-mcp-token-file helper))
+          ;; Over the socket, through the bridge: still no copy, and the
+          ;; verify script, which other programs run, calls it whole.
+          (let* ((cmd (emacs-os-mcp-claude-code-setup t))
+                 (entry (and (string-match "add-json --scope user emacs '\\(.*\\)'\\'" cmd)
+                             (emacs-os-mcp-protocol-parse (match-string 1 cmd))))
+                 (config (expand-file-name "claude.json" tmp)))
+            (should-not (string-search token cmd))
+            (should (equal (alist-get 'type entry) "stdio"))
+            (should (string-suffix-p "tools/emacs-os-mcp-bridge" (alist-get 'command entry)))
+            (should (file-executable-p (alist-get 'command entry)))
+            (should (member emacs-os-mcp-token-file (append (alist-get 'args entry) nil)))
+            (with-temp-file config
+              (insert (json-serialize `((mcpServers . ((emacs . ,entry)))))))
+            (with-temp-buffer
+              (call-process "python3" nil t nil
+                            (expand-file-name "tools/emacs-os-mcp-verify"
+                                              emacs-os-mcp--checkout)
+                            "--claude-config" config "--token-file" emacs-os-mcp-token-file)
+              (should (string-search "claude: ok: its entry runs the bridge" (buffer-string)))))
           (cl-flet ((header ()
                       (alist-get 'Authorization
                                  (emacs-os-mcp-protocol-parse

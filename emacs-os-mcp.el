@@ -90,6 +90,18 @@ The first Emacs to start listens here and forwards calls meant for the
 others; every Emacs also listens on a free port of its own."
   :type 'integer)
 
+(defcustom emacs-os-mcp-tcp t
+  "Non-nil serves clients on TCP ports as well as on unix sockets.
+Every Emacs serves on a unix socket of its own in the registry
+directory, and the front door also on door.sock there; the token is
+asked for on both.  A socket can be reached by your own programs only,
+a port by any program on this machine.  With this nil no port answers:
+the front-door port is still held, as the lock that says which Emacs
+is the front door, but every connection to it is closed unread, and
+clients connect through tools/emacs-os-mcp-bridge (see
+`emacs-os-mcp-claude-code-setup').  Restart the mode after changing it."
+  :type 'boolean)
+
 (defcustom emacs-os-mcp-instance-name nil
   "Name of this Emacs among the Emacsen serving MCP, or nil.
 nil picks \"main\" if it is free, else \"emacs2\", \"emacs3\"...  A name
@@ -433,17 +445,55 @@ It reads `emacs-os-mcp-token-file' each time it runs."
   (format "echo \"{\\\"Authorization\\\": \\\"Bearer $(cat %s)\\\"}\""
           (shell-quote-argument (expand-file-name emacs-os-mcp-token-file))))
 
-(defun emacs-os-mcp-claude-code-setup ()
+(defconst emacs-os-mcp--checkout
+  (let* ((file (or load-file-name buffer-file-name))
+         (source (and file (concat (file-name-sans-extension file) ".el"))))
+    (file-name-directory
+     (cond ((and source (file-exists-p source)) (file-truename source))
+           (file)
+           (t default-directory))))
+  "The directory of this package's sources, where tools/ is.
+A package build holds compiled files and links to the sources, so the
+truename of a source is followed.")
+
+(defun emacs-os-mcp-bridge-command ()
+  "Return the bridge's command line, as a list, for the front door.
+tools/emacs-os-mcp-bridge speaks MCP on its stdin and stdout and
+passes each message to the front door's unix socket with the token,
+read from `emacs-os-mcp-token-file' at each message."
+  (list (expand-file-name "tools/emacs-os-mcp-bridge" emacs-os-mcp--checkout)
+        "--socket"
+        (emacs-os-mcp-registry-door-socket
+         (emacs-os-mcp-registry-directory emacs-os-mcp-port))
+        "--token-file" (expand-file-name emacs-os-mcp-token-file)))
+
+(defun emacs-os-mcp--over-socket-p (arg)
+  "Return non-nil if client entries go through the socket.
+That is so when ARG (a prefix argument) is given or when
+`emacs-os-mcp-tcp' is nil."
+  (or arg (not emacs-os-mcp-tcp)))
+
+(defun emacs-os-mcp-claude-code-setup (&optional socket)
   "Copy a `claude mcp add-json' command for this server to the kill ring.
 The entry holds no copy of the token: its `headersHelper' reads
 `emacs-os-mcp-token-file' every time Claude Code connects, so it keeps
 working when the token is new (after a login, or a rotation).  The
-command first removes an entry of the same name, if there is one."
-  (interactive)
+command first removes an entry of the same name, if there is one.
+
+With SOCKET (a prefix argument), or when `emacs-os-mcp-tcp' is nil,
+the entry runs tools/emacs-os-mcp-bridge instead, which talks to the
+front door's unix socket and reads the token file at each message."
+  (interactive "P")
   (emacs-os-mcp--no-setup-when-solo)
-  (let* ((json (json-serialize `((type . "http")
-                                 (url . ,(emacs-os-mcp-url))
-                                 (headersHelper . ,(emacs-os-mcp--headers-helper)))))
+  (let* ((json (json-serialize
+                (if (emacs-os-mcp--over-socket-p socket)
+                    (let ((command (emacs-os-mcp-bridge-command)))
+                      `((type . "stdio")
+                        (command . ,(car command))
+                        (args . ,(vconcat (cdr command)))))
+                  `((type . "http")
+                    (url . ,(emacs-os-mcp-url))
+                    (headersHelper . ,(emacs-os-mcp--headers-helper))))))
          (cmd (format "claude mcp remove --scope user %s 2>/dev/null; claude mcp add-json --scope user %s %s"
                       emacs-os-mcp-server-name emacs-os-mcp-server-name
                       (if (string-search "'" json)
@@ -454,16 +504,22 @@ command first removes an entry of the same name, if there is one."
     (message "Copied: %s" cmd)
     cmd))
 
-(defun emacs-os-mcp-opencode-setup ()
+(defun emacs-os-mcp-opencode-setup (&optional socket)
   "Copy this server's entry for opencode.json (OpenCode 2.x) to the kill ring.
 It goes under \"mcp\" → \"servers\" in ~/.config/opencode/opencode.json.
-The token is read from `emacs-os-mcp-token-file' by OpenCode itself."
-  (interactive)
+The token is read from `emacs-os-mcp-token-file' by OpenCode itself.
+With SOCKET (a prefix argument), or when `emacs-os-mcp-tcp' is nil, the
+entry runs tools/emacs-os-mcp-bridge, which reads the token itself."
+  (interactive "P")
   (emacs-os-mcp--no-setup-when-solo)
   (emacs-os-mcp-token)
-  (let ((json (format "\"%s\": {\n  \"type\": \"remote\",\n  \"url\": \"%s\",\n  \"oauth\": false,\n  \"timeout\": { \"execution\": 70000 },\n  \"headers\": { \"Authorization\": \"Bearer {file:%s}\" }\n}"
+  (let ((json (if (emacs-os-mcp--over-socket-p socket)
+                  (format "\"%s\": {\n  \"type\": \"local\",\n  \"command\": %s,\n  \"timeout\": { \"execution\": 70000 }\n}"
+                          emacs-os-mcp-server-name
+                          (json-serialize (vconcat (emacs-os-mcp-bridge-command))))
+                (format "\"%s\": {\n  \"type\": \"remote\",\n  \"url\": \"%s\",\n  \"oauth\": false,\n  \"timeout\": { \"execution\": 70000 },\n  \"headers\": { \"Authorization\": \"Bearer {file:%s}\" }\n}"
                       emacs-os-mcp-server-name (emacs-os-mcp-url)
-                      (abbreviate-file-name emacs-os-mcp-token-file))))
+                      (abbreviate-file-name emacs-os-mcp-token-file)))))
     (kill-new json)
     (message "Copied: add it under \"mcp\" → \"servers\" in ~/.config/opencode/opencode.json")
     json))

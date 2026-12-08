@@ -60,6 +60,7 @@
 (defvar emacs-os-mcp-instance-name)
 (defvar emacs-os-mcp-registry-directory)
 (defvar emacs-os-mcp-failover-seconds)
+(defvar emacs-os-mcp-tcp)
 
 (defconst emacs-os-mcp-registry-forward-timeout 57
   "Seconds the front door waits for another instance to answer.
@@ -70,7 +71,11 @@ Tools cap their own waits at 55 s, and Claude Code waits 60 s.")
 (defvar emacs-os-mcp-registry--door nil "The front-door port.")
 (defvar emacs-os-mcp-registry--door-proc nil
   "The front-door listener while this instance is the front door.")
-(defvar emacs-os-mcp-registry--port nil "This instance's own port.")
+(defvar emacs-os-mcp-registry--port nil
+  "This instance's own port, or nil when it serves on its socket only.")
+(defvar emacs-os-mcp-registry--socket nil "This instance's own unix socket.")
+(defvar emacs-os-mcp-registry--door-socket-proc nil
+  "The front door's unix socket listener while this instance is the front door.")
 (defvar emacs-os-mcp-registry--token nil "The bearer token, sent when forwarding.")
 (defvar emacs-os-mcp-registry--started nil "When this instance registered (float time).")
 (defvar emacs-os-mcp-registry--timer nil "The heartbeat timer.")
@@ -154,9 +159,16 @@ A pid whose process started after ENTRY was written has been reused."
             (<= (float-time start) (+ started 5)))))))
 
 (defun emacs-os-mcp-registry--delete-if-same (file entry)
-  "Delete FILE if it still holds ENTRY (or is still unreadable, if nil)."
+  "Delete FILE if it still holds ENTRY (or is still unreadable, if nil).
+ENTRY's socket goes with it when nothing answers there."
   (when (equal (emacs-os-mcp-registry--read file) entry)
-    (ignore-errors (delete-file file))))
+    (ignore-errors (delete-file file))
+    (let ((socket (alist-get 'socket entry)))
+      (when (and (stringp socket)
+                 (equal (file-name-directory socket) emacs-os-mcp-registry--dir)
+                 (emacs-os-mcp-http--socket-p socket)
+                 (not (emacs-os-mcp-http--socket-answers-p socket)))
+        (ignore-errors (delete-file socket))))))
 
 (defun emacs-os-mcp-registry-instances ()
   "Return the entries of the live instances, front door first.
@@ -225,6 +237,7 @@ Stale files are deleted on the way."
   `((name . ,(or name emacs-os-mcp-registry--name))
     (pid . ,(emacs-pid))
     (port . ,emacs-os-mcp-registry--port)
+    (socket . ,emacs-os-mcp-registry--socket)
     (door . ,emacs-os-mcp-registry--door)
     (front . ,(if (emacs-os-mcp-registry-front-p) t :json-false))
     (started . ,emacs-os-mcp-registry--started)
@@ -310,13 +323,44 @@ If another live Emacs took our name meanwhile, pick a new one."
 
 ;;; The front door
 
+(defun emacs-os-mcp-registry-door-socket (&optional dir)
+  "Return the front door's unix socket in DIR (default: the one in use)."
+  (expand-file-name "door.sock" (or dir emacs-os-mcp-registry--dir)))
+
 (defun emacs-os-mcp-registry--try-door ()
-  "Listen on the front-door port if it is free; return non-nil if so."
+  "Become the front door if its port is free; return non-nil if so.
+The port is the lock: the kernel lets one Emacs bind it, and that one
+also serves the front door's unix socket.  Without `emacs-os-mcp-tcp'
+the port is only held, and every connection to it is closed unread."
   (condition-case nil
-      (progn (setq emacs-os-mcp-registry--door-proc
-                   (emacs-os-mcp-http-listen emacs-os-mcp-registry--door))
-             t)
+      (progn
+        (setq emacs-os-mcp-registry--door-proc
+              (emacs-os-mcp-http-listen emacs-os-mcp-registry--door
+                                        (not emacs-os-mcp-tcp)))
+        (condition-case err
+            (setq emacs-os-mcp-registry--door-socket-proc
+                  (emacs-os-mcp-http-listen-local
+                   (emacs-os-mcp-registry-door-socket) t t))
+          (error (message "emacs-os-mcp: no front-door socket: %s"
+                          (error-message-string err))))
+        t)
     (error nil)))
+
+(defun emacs-os-mcp-registry--door-where ()
+  "Return where the front door answers, for messages."
+  (concat (if emacs-os-mcp-tcp
+              (format "http://127.0.0.1:%d/mcp and " emacs-os-mcp-registry--door)
+            "")
+          (abbreviate-file-name (emacs-os-mcp-registry-door-socket))))
+
+(defun emacs-os-mcp-registry--drop-door ()
+  "Stop serving as the front door."
+  (when (processp emacs-os-mcp-registry--door-socket-proc)
+    (emacs-os-mcp-http-unlisten emacs-os-mcp-registry--door-socket-proc))
+  (when (processp emacs-os-mcp-registry--door-proc)
+    (emacs-os-mcp-http-unlisten emacs-os-mcp-registry--door-proc))
+  (setq emacs-os-mcp-registry--door-proc nil
+        emacs-os-mcp-registry--door-socket-proc nil))
 
 (defun emacs-os-mcp-registry--check-stranger ()
   "Warn once if the front-door port is held by something not registered."
@@ -354,12 +398,12 @@ running after the server started."
           (cond
            ((emacs-os-mcp-registry-front-p))
            (emacs-os-mcp-registry--door-proc
-            (setq emacs-os-mcp-registry--door-proc nil)
+            (emacs-os-mcp-registry--drop-door)
             (message "emacs-os-mcp: \"%s\" lost the front-door port %d"
                      emacs-os-mcp-registry--name emacs-os-mcp-registry--door))
            ((emacs-os-mcp-registry--try-door)
-            (message "emacs-os-mcp: \"%s\" took over the front door, http://127.0.0.1:%d/mcp"
-                     emacs-os-mcp-registry--name emacs-os-mcp-registry--door))
+            (message "emacs-os-mcp: \"%s\" took over the front door, %s"
+                     emacs-os-mcp-registry--name (emacs-os-mcp-registry--door-where)))
            (t (emacs-os-mcp-registry--check-stranger)))
           (emacs-os-mcp-registry--refresh))
       (error (message "emacs-os-mcp: registry heartbeat failed: %s"
@@ -376,7 +420,27 @@ Listen on a free port and, if it is free, on DOOR too.  WANTED is the
 preferred name (nil for automatic), TOKEN the bearer token and DIR the
 registry directory.  Return non-nil if this instance is the front door."
   (emacs-os-mcp-registry-stop)
-  (setq emacs-os-mcp-registry--port (emacs-os-mcp-http-start 0 token)
+  (emacs-os-mcp-http-stop)
+  (setq emacs-os-mcp-http--token token
+        emacs-os-mcp-registry--dir dir
+        emacs-os-mcp-registry--port
+        (and emacs-os-mcp-tcp
+             (process-contact (emacs-os-mcp-http-listen 0) :service))
+        emacs-os-mcp-registry--socket
+        (condition-case err
+            (process-get (emacs-os-mcp-http-listen-local
+                          (expand-file-name (format "%d.sock" (emacs-pid)) dir)
+                          t t)
+                         :emacs-os-mcp-file)
+          ;; With a port to serve on, a socket that cannot be made (a
+          ;; registry directory with too long a name) is only a loss.
+          (error (if (not emacs-os-mcp-tcp)
+                     (signal (car err) (cdr err))
+                   (display-warning
+                    'emacs-os-mcp
+                    (format "No socket of its own, serving on its port only: %s"
+                            (error-message-string err)))
+                   nil)))
         emacs-os-mcp-registry--token token
         emacs-os-mcp-registry--door door
         emacs-os-mcp-registry--dir dir
@@ -407,6 +471,9 @@ registry directory.  Return non-nil if this instance is the front door."
   (setq emacs-os-mcp-protocol-route-function nil
         emacs-os-mcp-registry--timer nil
         emacs-os-mcp-registry--door-proc nil
+        emacs-os-mcp-registry--door-socket-proc nil
+        emacs-os-mcp-registry--socket nil
+        emacs-os-mcp-registry--port nil
         emacs-os-mcp-registry--name nil
         emacs-os-mcp-registry--written nil)
   (emacs-os-mcp-http-stop))
@@ -440,8 +507,13 @@ registry directory.  Return non-nil if this instance is the front door."
 (defun emacs-os-mcp-registry--forward (entry id params respond)
   "Send tools/call PARAMS, request ID, to instance ENTRY; RESPOND later.
 The answer is relayed unchanged, so it carries that instance's events."
-  (let ((name (alist-get 'name entry))
-        (port (alist-get 'port entry)))
+  (let* ((name (alist-get 'name entry))
+         (socket (alist-get 'socket entry))
+         ;; Its socket when it has one: nothing else on this machine can
+         ;; reach that, whereas any local program can reach a port.
+         (port (if (and (stringp socket) (file-exists-p socket))
+                   socket
+                 (alist-get 'port entry))))
     (emacs-os-mcp-http-post
      port emacs-os-mcp-registry--token
      (emacs-os-mcp-protocol--encode
@@ -458,7 +530,7 @@ The answer is relayed unchanged, so it carries that instance's events."
          ((eq body 'refused)
           (emacs-os-mcp-registry--forget entry)
           (emacs-os-mcp-protocol-error-response
-           id (format "Emacs \"%s\" is gone (nothing answers on its port %s). %s"
+           id (format "Emacs \"%s\" is gone (nothing answers on %s). %s"
                       name port (emacs-os-mcp-registry--summary))))
          ((eq body 'timeout)
           (emacs-os-mcp-protocol-error-response
@@ -488,11 +560,12 @@ relayed answer) or an isError response when no live Emacs has NAME."
   (let-alist entry
     (let ((up (max 0 (- (float-time) (or .started (float-time))))))
       (concat
-       (format "%s%s%s  pid %s, port %s, Emacs %s, up %s\n"
+       (format "%s%s%s  pid %s, %s, Emacs %s, up %s\n"
                .name
                (if (eq .front t) "  [default, front door]" "")
                (if (equal .name emacs-os-mcp-registry--name) "  [this one]" "")
-               .pid .port .emacs_version
+               .pid (if .port (format "port %s" .port) "socket only")
+               .emacs_version
                (if (< up 3600) (format "%dm" (/ up 60))
                  (format "%dh%02dm" (/ up 3600) (% (/ (truncate up) 60) 60))))
        (format "  buffer %S%s  directory %s  frame %S\n"
@@ -523,15 +596,17 @@ relayed answer) or an isError response when no live Emacs has NAME."
                              (emacs-os-mcp-registry-instances)
                              :key (lambda (e) (alist-get 'name e)) :test #'equal)))
       (concat
-       (format "\"%s\", %s, own port %d"
+       (format "\"%s\", %s, own %s"
                emacs-os-mcp-registry--name
                (if (emacs-os-mcp-registry-front-p)
-                   (format "front door on http://127.0.0.1:%d/mcp" emacs-os-mcp-registry--door)
+                   (format "front door on %s" (emacs-os-mcp-registry--door-where))
                  (format "behind the front door %s on port %d"
                          (let ((f (emacs-os-mcp-registry--front-name)))
                            (if f (format "\"%s\"" f) "(none yet)"))
                          emacs-os-mcp-registry--door))
-               emacs-os-mcp-registry--port)
+               (if emacs-os-mcp-registry--port
+                   (format "port %d and socket" emacs-os-mcp-registry--port)
+                 "socket only"))
        (if others
            (concat "; others: "
                    (mapconcat (lambda (e) (format "%s (pid %s)" (alist-get 'name e)

@@ -115,6 +115,29 @@ entry of the same name, so it can be run again at any time.
 
 Tools show up as `mcp__emacs__state`, `mcp__emacs__run_command`, and so on.
 
+### Over a unix socket, with no port
+
+Every Emacs also serves on a unix socket in the registry directory,
+which only you can enter, and the front door on `door.sock` there; the
+token is asked for on the sockets too. A port can be reached by any
+program on this machine, a socket by yours alone. To use the socket,
+`C-u M-x emacs-os-mcp-claude-code-setup` copies an entry that runs
+`tools/emacs-os-mcp-bridge` (python3), which speaks MCP on its stdin and
+stdout and passes each message to the socket, reading the token file
+for each one:
+
+```sh
+claude mcp remove --scope user emacs 2>/dev/null; claude mcp add-json --scope user emacs '{"type":"stdio","command":"/path/to/emacs-os-mcp/tools/emacs-os-mcp-bridge","args":["--socket","/run/user/1000/emacs-os-mcp/8731/door.sock","--token-file","/run/user/1000/emacs-os-mcp/token"]}'
+```
+
+`/path/to/emacs-os-mcp` is this package's source directory (a package
+build's links are followed to it). Once every client of yours goes
+through the bridge, set `emacs-os-mcp-tcp` to nil and restart the mode:
+then no port answers at all. The front-door port is still held, as the
+lock that says which Emacs is the front door, but every connection to
+it is closed unread. With it nil, the setup commands copy the socket
+entries without a prefix argument.
+
 ### OpenCode (2.x)
 
 `M-x emacs-os-mcp-opencode-setup` copies an entry for
@@ -131,7 +154,15 @@ Tools show up as `mcp__emacs__state`, `mcp__emacs__run_command`, and so on.
 ```
 
 OpenCode reads the file itself when it starts, so this entry holds no
-token either.
+token either. Over the socket (`C-u M-x emacs-os-mcp-opencode-setup`):
+
+```json
+"emacs": {
+  "type": "local",
+  "command": ["/path/to/emacs-os-mcp/tools/emacs-os-mcp-bridge","--socket","/run/user/1000/emacs-os-mcp/8731/door.sock","--token-file","/run/user/1000/emacs-os-mcp/token"],
+  "timeout": { "execution": 70000 }
+}
+```
 
 ## Setup in steps, and one command that checks it
 
@@ -154,7 +185,11 @@ For a person or an agent setting this up. Each step can be run as it is.
 
    It prints one line each for the token, the server and Claude Code's
    entry, `ok` or what is missing with the fix, and exits 0 only when
-   all three are ok. It tries the token and never prints it.
+   all three are ok. It tries the token and never prints it. The server
+   is tried on the front door's socket first, then on the port; an
+   entry is good as an `http` one whose `headersHelper` reads the token
+   file, or as a `stdio` one that runs the bridge with that
+   `--token-file`.
 6. Start a new Claude Code session (or `/mcp` in a running one). The
    tools are `mcp__emacs__state` and so on.
 
@@ -176,13 +211,14 @@ unique among running Emacsen: a name that is taken gets a number
 (`mail2`).
 
 One Emacs holds the front-door port (`emacs-os-mcp-port`, 8731) and is
-the only one clients talk to. Every Emacs also listens on a free port
-of its own and registers itself in a private directory
-(`$XDG_RUNTIME_DIR/emacs-os-mcp/8731/`, one file per Emacs, mode 600).
-When a tool call names another Emacs, the front door forwards it there
-without blocking and passes the answer back unchanged, including that
+the only one clients talk to; it also serves `door.sock` in the
+registry directory. Every Emacs also listens on a free port of its own
+and on a socket of its own (`PID.sock`), and registers itself in a
+private directory (`$XDG_RUNTIME_DIR/emacs-os-mcp/8731/`, one file per
+Emacs, mode 600). When a tool call names another Emacs, the front door
+forwards it there, on its socket when it has one, without blocking and passes the answer back unchanged, including that
 Emacs's events. If the front door exits or crashes, another Emacs takes
-the port over within about a second. New Emacsen need no client setup
+the port, and `door.sock` with it, over within about a second. New Emacsen need no client setup
 and no reconnect.
 
 For the agent:
@@ -484,6 +520,14 @@ In a marked buffer `state` shows no visible text, `buffer_read` refuses,
 and `screenshot` refuses while the buffer is in a window of the frame.
 A package can tell that this Emacs honors the mark with
 `(default-boundp 'emacs-os-mcp-private)`.
+
+If you run an agent in your own Emacs beside sandboxed ones, you may
+also tell it so in its own instructions, as optional hardening (for
+Claude Code, a line in your `~/.claude/CLAUDE.md`): "Never read a
+sandboxed Emacs's buffers, its socket or its stored text, by any tool;
+ask me for what you need from it." The instructions your Emacs sends
+already say this; a line of your own makes it the agent's rule
+everywhere, not only where this server is connected.
 
 This guards against reading by accident and is not a boundary: `eval`,
 `run_command` and `send_keys` still reach every buffer. It covers a

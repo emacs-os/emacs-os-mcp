@@ -3,6 +3,7 @@
 
 usage: emacs-os-mcp-verify [--port PORT] [--token-file FILE]
                            [--claude-config FILE] [--name NAME]
+                           [--socket FILE]
 
 One line per check, "ok" or what is wrong and how to fix it; exit 0 only
 when every line is ok.  It reads the token to try it and never prints it,
@@ -10,14 +11,18 @@ and of a client's entry it reads the keys, not the values.
 
   token   the token file exists, is yours alone, and is in the runtime
           directory (where each login gets a new one)
-  server  an Emacs answers on the port, and accepts that token
+  server  an Emacs answers on the front door's socket (door.sock in the
+          registry directory), or else on the port, and accepts that token
   claude  Claude Code's entry for the server reads the token when it
-          connects and holds no copy of it
+          connects and holds no copy of it: an "http" entry whose
+          headersHelper reads the token file, or a "stdio" entry that
+          runs emacs-os-mcp-bridge with that --token-file
 """
 import argparse
 import http.client
 import json
 import os
+import socket
 import stat
 import sys
 
@@ -27,9 +32,12 @@ p.add_argument("--port", type=int, default=8731)
 p.add_argument("--token-file")
 p.add_argument("--claude-config", default=os.path.expanduser("~/.claude.json"))
 p.add_argument("--name", default="emacs")
+p.add_argument("--socket")
 a = p.parse_args()
 
 runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+door_socket = a.socket or (os.path.join(runtime, "emacs-os-mcp", str(a.port), "door.sock")
+                           if runtime else None)
 new_place = os.path.join(runtime, "emacs-os-mcp", "token") if runtime else None
 old_place = os.path.expanduser("~/.emacs.d/emacs-os-mcp-token")
 token_file = a.token_file or (new_place if new_place and os.path.exists(new_place)
@@ -64,8 +72,19 @@ except PermissionError:
     say("token", False, f"{token_file} cannot be read")
 
 # server
-def ping(tok):
-    c = http.client.HTTPConnection("127.0.0.1", a.port, timeout=5)
+class Unix(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=5)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(5)
+        self.sock.connect(self.path)
+
+
+def ping(tok, path=None):
+    c = Unix(path) if path else http.client.HTTPConnection("127.0.0.1", a.port, timeout=5)
     h = {"Content-Type": "application/json"}
     if tok:
         h["Authorization"] = "Bearer " + tok
@@ -77,7 +96,18 @@ def ping(tok):
     return r.status
 
 
-try:
+status = None
+if door_socket and os.path.exists(door_socket):
+    try:
+        status = ping(token, door_socket)
+    except OSError:
+        status = None
+if status == 200:
+    say("server", True, f"an Emacs answers on {door_socket} and accepts the token")
+elif status == 401:
+    say("server", False, f"an Emacs answers on {door_socket} but refuses the token in {token_file}. Turn emacs-os-mcp-mode off and on in that Emacs")
+else:
+  try:
     status = ping(token)
     if status == 200:
         say("server", True, f"an Emacs answers on 127.0.0.1:{a.port} and accepts the token")
@@ -85,14 +115,27 @@ try:
         say("server", False, f"an Emacs answers on port {a.port} but refuses the token in {token_file}. Turn emacs-os-mcp-mode off and on in that Emacs")
     else:
         say("server", False, f"port {a.port} answers HTTP {status}, which is not emacs-os-mcp")
-except (ConnectionRefusedError, OSError):
-    say("server", False, f"nothing answers on 127.0.0.1:{a.port}. Start Emacs with emacs-os-mcp-mode on")
+  except (ConnectionRefusedError, OSError, http.client.HTTPException):
+    say("server", False, f"nothing answers on 127.0.0.1:{a.port}" + (f" or {door_socket}" if door_socket else "") + ". Start Emacs with emacs-os-mcp-mode on")
 
 # claude
 try:
     entry = json.load(open(a.claude_config)).get("mcpServers", {}).get(a.name)
     if entry is None:
         say("claude", False, f"Claude Code has no user-scope server called \"{a.name}\". In Emacs: M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
+    elif entry.get("type") == "stdio" or "command" in entry:
+        args = entry.get("args") or []
+        env = entry.get("env") or {}
+        if not str(entry.get("command", "")).endswith("emacs-os-mcp-bridge"):
+            say("claude", False, "its entry runs something other than emacs-os-mcp-bridge. In Emacs: C-u M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
+        elif any("TOKEN" in k.upper() for k in env):
+            say("claude", False, "its entry holds a copy of the token, which stops working at the next login. In Emacs: C-u M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
+        elif "--token-file" not in args or args[args.index("--token-file") + 1:][:1] != [token_file]:
+            say("claude", False, f"its entry reads another token file than {token_file}. In Emacs: C-u M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
+        elif not os.access(entry["command"], os.X_OK):
+            say("claude", False, f"its entry runs {entry['command']}, which is missing or not executable. In Emacs: C-u M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
+        else:
+            say("claude", True, "its entry runs the bridge, which reads the token at each message and holds no copy")
     elif "Authorization" in {k for k in (entry.get("headers") or {})}:
         say("claude", False, "its entry holds a copy of the token, which stops working at the next login. In Emacs: M-x emacs-os-mcp-claude-code-setup, then run the command it copies")
     elif "headersHelper" not in entry:

@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""emacs-os-mcp-bridge: MCP on stdin and stdout, passed to an Emacs's socket.
+
+usage: emacs-os-mcp-bridge --socket FILE --token-file FILE
+
+A client that speaks MCP over stdio (Claude Code's "stdio" entries,
+OpenCode's "local" ones) runs this.  Each message it reads, one JSON
+text per line, goes as an HTTP POST to /mcp on the unix socket FILE,
+with the bearer token read from the token file for that message (so a
+new token at login, or a rotation, needs nothing redone).  Each answer
+is written back as one line; a notification gets none.  Messages are
+passed on as they come, each in a thread of its own, so a slow tool
+call does not hold up a ping or a cancel.
+
+The socket is the front door's door.sock in emacs-os-mcp's registry
+directory, which only you can enter; `M-x emacs-os-mcp-claude-code-setup`
+with a prefix argument writes the entry.  Nothing here reads or prints
+the token beyond sending it.
+"""
+import argparse
+import http.client
+import json
+import socket
+import sys
+import threading
+
+TIMEOUT = 70  # tools cap their waits at 55 s; the front door forwards for 57 s
+
+
+class Unix(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=TIMEOUT)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(TIMEOUT)
+        self.sock.connect(self.path)
+
+
+out = threading.Lock()
+
+
+def write(obj_or_text):
+    text = obj_or_text if isinstance(obj_or_text, str) else json.dumps(obj_or_text)
+    if "\n" in text:
+        text = json.dumps(json.loads(text), ensure_ascii=False)
+    with out:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+
+
+def error(rid, message):
+    write({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": message}})
+
+
+def token(file):
+    with open(file) as f:
+        return f.read().strip()
+
+
+def handle(line, a):
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        return error(None, "The bridge got a line that is not JSON")
+    rid = msg.get("id") if isinstance(msg, dict) else None
+    try:
+        tok = token(a.token_file)
+    except OSError:
+        if rid is not None:
+            error(rid, f"No token in {a.token_file}: start Emacs with emacs-os-mcp-mode on")
+        return
+    try:
+        c = Unix(a.socket)
+        c.request("POST", "/mcp", body=line.encode("utf-8"),
+                  headers={"Content-Type": "application/json",
+                           "Accept": "application/json, text/event-stream",
+                           "Authorization": "Bearer " + tok})
+        r = c.getresponse()
+        body = r.read().decode("utf-8", "replace")
+        c.close()
+    except (FileNotFoundError, ConnectionRefusedError):
+        if rid is not None:
+            error(rid, f"No Emacs answers on {a.socket}: start Emacs with emacs-os-mcp-mode on")
+        return
+    except (OSError, http.client.HTTPException) as e:
+        if rid is not None:
+            error(rid, f"The Emacs on {a.socket} did not answer ({type(e).__name__})")
+        return
+    if r.status == 202 or not body.strip():
+        return
+    if r.status == 401:
+        if rid is not None:
+            error(rid, f"The Emacs refused the token in {a.token_file}: turn emacs-os-mcp-mode off and on in it")
+        return
+    if rid is not None or r.status == 200:
+        write(body.strip())
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--socket", required=True)
+    p.add_argument("--token-file", required=True)
+    a = p.parse_args()
+    threads = []
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        t = threading.Thread(target=handle, args=(line, a), daemon=True)
+        t.start()
+        threads = [x for x in threads if x.is_alive()] + [t]
+    for t in threads:
+        t.join(TIMEOUT)
+
+
+if __name__ == "__main__":
+    main()
