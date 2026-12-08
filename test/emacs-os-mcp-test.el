@@ -894,7 +894,8 @@ environment, so it never sees your own.  All is cleaned up."
                            (concat "XDG_RUNTIME_DIR=" (expand-file-name "r" ,tmp))
                            "INSIDE_EMACS")
                      process-environment))
-            (emacs-os-mcp-profiles nil))
+            (emacs-os-mcp-profiles nil)
+            (emacs-os-mcp-profile-show-on-start nil))
        (unwind-protect
            (progn
              (dolist (dir '("r" "home/.emacs.d/profiles/mail" "home/.ssh" "home/.cache/x"
@@ -1065,6 +1066,27 @@ as bwrap does on Linux (an open network, an overlay) is refused."
                    '("--mixed")))
     (should-error (emacs-os-mcp-profile--arguments "browse") :type 'user-error)))
 
+(ert-deftest eomcp-launcher-start-opens-no-window-unless-asked ()
+  "A profile starts with no window; a prefix or the setting shows it."
+  (let ((emacs-os-mcp-profiles '(("mail" :init-directory "/i/")))
+        (shown nil))
+    (cl-letf (((symbol-function 'emacs-os-mcp-profile--run) (lambda (&rest _) "mail: up"))
+              ((symbol-function 'emacs-os-mcp-profile-show) (lambda (name) (push name shown))))
+      (let ((emacs-os-mcp-profile-show-on-start nil) (inhibit-message t))
+        (emacs-os-mcp-profile-start "mail")
+        (should-not shown)
+        (emacs-os-mcp-profile-start "mail" '(4))
+        (should (equal shown '("mail")))
+        (let ((emacs-os-mcp-profile-show-on-start t))
+          (emacs-os-mcp-profile-restart "mail"))
+        (should (equal shown '("mail" "mail")))))))
+
+(ert-deftest eomcp-launcher-peek-text-cannot-act-or-reorder ()
+  "A sandbox's screen shown as text keeps no control or direction marks."
+  (should (equal (emacs-os-mcp-profile--plain
+                  (concat "a\tb\n" "\e]52;c;eA==\a" "x\u202Ey\u2066z\u200F" "\u0085\177ok"))
+                 "a\tb\n]52;c;eA==xyzok")))
+
 (ert-deftest eomcp-launcher-is-shown-in-a-window-running-only-it ()
   "A profile's window runs the launcher's show command and nothing else.
 On macOS that is a Terminal window whose shell is replaced by it."
@@ -1121,7 +1143,19 @@ Its descriptor has exactly the agreed keys and goes when it stops."
       (write-region "one mail" nil (expand-file-name "store/1" home) nil 'silent)
       (let ((inhibit-message t))
         (setq eomcp-test--launcher-up "mail")
-        (emacs-os-mcp-profile-start "mail" t))
+        (emacs-os-mcp-profile-start "mail"))
+      ;; Its screen can be looked at as text, in a private buffer of ours
+      ;; that stops refreshing when it is killed.
+      (let* ((buffer (save-window-excursion (emacs-os-mcp-profile-peek "mail")))
+             (timer (buffer-local-value 'emacs-os-mcp-profile--peek-timer buffer)))
+        (with-current-buffer buffer
+          (should emacs-os-mcp-private)
+          (should buffer-read-only)
+          (should (> (buffer-size) 1))
+          (should-not (string-match-p "[\0-\10\13-\37\177]" (buffer-string))))
+        (should (memq timer timer-list))
+        (kill-buffer buffer)
+        (should-not (memq timer timer-list)))
       ;; The layout and the descriptor other programs rely on.
       (should (= (file-modes dir) #o700))
       (should (= (file-modes descriptor) #o600))
@@ -1225,7 +1259,7 @@ Neither by 127.0.0.1 nor by the address of its own gateway."
                           nil (expand-file-name "init.el" init) nil 'silent)
             (let ((inhibit-message t))
               (setq eomcp-test--launcher-up "web")
-              (emacs-os-mcp-profile-start "web" t))
+              (emacs-os-mcp-profile-start "web"))
             ;; It runs as you and loaded its own init, as a profile with no
             ;; network does (pasta's namespace would make it uid 0, and an
             ;; Emacs that cannot find its user skips its init directory).
@@ -1279,7 +1313,7 @@ with a hidden target (OSC 8), a title of the program's choosing."
            (terminal nil) (answer nil))
       (let ((inhibit-message t))
         (setq eomcp-test--launcher-up "t")
-        (emacs-os-mcp-profile-start "t" t))
+        (emacs-os-mcp-profile-start "t"))
       (unwind-protect
           (progn
             ;; A terminal of our own, attached as yours would be; `script'

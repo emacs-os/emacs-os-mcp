@@ -92,6 +92,14 @@ macOS's Terminal that runs the show command alone, through osascript."
   :type '(choice (const :tag "macOS Terminal" terminal-app)
                  (repeat string)))
 
+(defcustom emacs-os-mcp-profile-show-on-start nil
+  "Non-nil shows a profile in a terminal window when it starts.
+By default a profile runs with no window: its agent drives it, and you
+talk to the agent from your own Emacs.  `emacs-os-mcp-profile-show'
+opens a window at any time, and `emacs-os-mcp-profile-peek' shows the
+screen as text in a buffer of yours."
+  :type 'boolean)
+
 (defcustom emacs-os-mcp-profile-mixed nil
   "Non-nil lets a profile holding data run beside one with the network.
 Several profiles may be up at once.  By default the launcher still
@@ -201,18 +209,114 @@ this Emacs.  Closing it leaves the profile running."
   (message "Profile \"%s\" is shown in its own terminal window" name))
 
 ;;;###autoload
-(defun emacs-os-mcp-profile-start (name &optional no-window)
-  "Start the sandboxed Emacs of profile NAME and show it.
-With NO-WINDOW (a prefix argument), start it without a terminal window;
-`emacs-os-mcp-profile-show' opens one later.  The launcher refuses
-whatever would break its rules, and its sentence is this command's
-error."
+(defun emacs-os-mcp-profile-start (name &optional show)
+  "Start the sandboxed Emacs of profile NAME.
+It runs with no window: its agent drives it, and you talk to the agent
+from your own Emacs.  With SHOW (a prefix argument), or with
+`emacs-os-mcp-profile-show-on-start' set, it is also shown in a
+terminal window of its own; `emacs-os-mcp-profile-show' opens one
+later, and `emacs-os-mcp-profile-peek' shows its screen as text in a
+buffer.  The launcher refuses whatever would break its rules, and its
+sentence is this command's error."
   (interactive (list (emacs-os-mcp-profile--read "Start profile: ")
                      current-prefix-arg))
   (let ((answer (apply #'emacs-os-mcp-profile--run
                        (emacs-os-mcp-profile--arguments name))))
-    (unless no-window (emacs-os-mcp-profile-show name))
+    (when (or show emacs-os-mcp-profile-show-on-start)
+      (emacs-os-mcp-profile-show name))
     (message "%s" answer)))
+
+;;; Peek: its screen as text, in a buffer of yours
+
+(defvar emacs-os-mcp-private)
+
+(defvar emacs-os-mcp-profile-peek-seconds 2
+  "How often a visible peek buffer is refreshed, in seconds.")
+
+(defvar-local emacs-os-mcp-profile--peek-name nil
+  "The profile a peek buffer shows.")
+
+(defvar-local emacs-os-mcp-profile--peek-timer nil
+  "The timer that refreshes a peek buffer.")
+
+(defun emacs-os-mcp-profile--plain (text)
+  "Return TEXT with nothing that could act or reorder itself on screen.
+Every control character but tab and newline goes (C0, DEL, C1), and so
+do the marks and overrides that change the direction of text (a line
+could otherwise show its words in another order than they are)."
+  (apply #'string
+         (cl-remove-if (lambda (c)
+                         (or (and (< c 32) (not (memq c '(?\t ?\n))))
+                             (<= 127 c 159)
+                             (memq c '(#x61c #x200e #x200f))
+                             (<= #x202a c #x202e)
+                             (<= #x2066 c #x2069)))
+                       (string-to-list text))))
+
+(define-derived-mode emacs-os-mcp-profile-peek-mode special-mode "Sandbox"
+  "A picture of a sandboxed Emacs's screen, as text.
+It is what a program in the sandbox chose to show: nothing in it is
+acted on, it has no links, and an agent driving your Emacs does not
+read it (`emacs-os-mcp-private').  \\<emacs-os-mcp-profile-peek-mode-map>\\[quit-window] hides it."
+  (setq-local emacs-os-mcp-private t)
+  (setq-local font-lock-defaults nil)
+  (setq-local truncate-lines t)
+  (buffer-disable-undo))
+
+(defun emacs-os-mcp-profile--peek-refresh (buffer)
+  "Show the current screen of BUFFER's profile in BUFFER."
+  (with-current-buffer buffer
+    (let* ((name emacs-os-mcp-profile--peek-name)
+           (screen (condition-case err
+                       (emacs-os-mcp-profile--run "capture" name)
+                     (user-error (format "[%s]" (cadr err)))))
+           (line (line-number-at-pos))
+           (inhibit-read-only t))
+      (erase-buffer)
+      (insert (emacs-os-mcp-profile--plain screen) "\n")
+      (goto-char (point-min))
+      (forward-line (1- line))
+      (setq header-line-format
+            (format " SANDBOX: %s  (its screen as text, refreshed every %ss; nothing here is acted on)"
+                    name emacs-os-mcp-profile-peek-seconds)))))
+
+(defun emacs-os-mcp-profile--peek-tick (buffer)
+  "Refresh BUFFER if it is shown in a window.
+Its timer is cancelled when it is killed."
+  (when (and (buffer-live-p buffer) (get-buffer-window buffer t))
+    (let ((debug-on-error nil))
+      (condition-case nil
+          (emacs-os-mcp-profile--peek-refresh buffer)
+        (error nil)))))
+
+(defun emacs-os-mcp-profile--peek-cancel ()
+  "Stop refreshing this peek buffer."
+  (when (timerp emacs-os-mcp-profile--peek-timer)
+    (cancel-timer emacs-os-mcp-profile--peek-timer)))
+
+;;;###autoload
+(defun emacs-os-mcp-profile-peek (name)
+  "Show the screen of the sandboxed Emacs of profile NAME, as text.
+A read-only buffer of yours, refreshed while it is shown: a plain-text
+picture with no escape sequence, no control character and no link,
+marked private so that an agent driving this Emacs does not read it.
+For looking, never for typing: you talk to its agent from your Emacs,
+and a sandbox never needs a password."
+  (interactive (list (emacs-os-mcp-profile--read "Peek at profile: ")))
+  (let ((buffer (get-buffer-create (format "*sandbox: %s*" name))))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'emacs-os-mcp-profile-peek-mode)
+        (emacs-os-mcp-profile-peek-mode))
+      (setq emacs-os-mcp-profile--peek-name name)
+      (emacs-os-mcp-profile--peek-cancel)
+      (setq emacs-os-mcp-profile--peek-timer
+            (run-with-timer emacs-os-mcp-profile-peek-seconds
+                            emacs-os-mcp-profile-peek-seconds
+                            #'emacs-os-mcp-profile--peek-tick buffer))
+      (add-hook 'kill-buffer-hook #'emacs-os-mcp-profile--peek-cancel nil t))
+    (emacs-os-mcp-profile--peek-refresh buffer)
+    (pop-to-buffer buffer)
+    buffer))
 
 ;;;###autoload
 (defun emacs-os-mcp-profile-stop (name)
@@ -223,15 +327,15 @@ into a writable bind is gone."
   (message "%s" (emacs-os-mcp-profile--run "stop" name)))
 
 ;;;###autoload
-(defun emacs-os-mcp-profile-restart (name &optional no-window)
+(defun emacs-os-mcp-profile-restart (name &optional show)
   "Stop the profile NAME and start a clean one.
 An agent runs Lisp in a sandboxed Emacs and can leave it changed for
-the next conversation; this is the reset.  NO-WINDOW is as for
+the next conversation; this is the reset.  SHOW is as for
 `emacs-os-mcp-profile-start'."
   (interactive (list (emacs-os-mcp-profile--read "Restart profile: ")
                      current-prefix-arg))
   (emacs-os-mcp-profile--run "stop" name)
-  (emacs-os-mcp-profile-start name no-window))
+  (emacs-os-mcp-profile-start name show))
 
 ;;;###autoload
 (defun emacs-os-mcp-profile-status ()

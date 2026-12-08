@@ -259,8 +259,9 @@ the launcher is `tools/emacs-os-mcp-profile`, and from Emacs:
 
 | Command | What it does |
 |---|---|
-| `M-x emacs-os-mcp-profile-start` | Start a profile and show it in a terminal window of its own. |
-| `M-x emacs-os-mcp-profile-show` | Open that window again. Closing it leaves the profile running. |
+| `M-x emacs-os-mcp-profile-start` | Start a profile. It runs with no window: its agent drives it, and you talk to the agent from your own Emacs. With a prefix argument (or `emacs-os-mcp-profile-show-on-start` set) it is also shown in a terminal window of its own. |
+| `M-x emacs-os-mcp-profile-show` | Show it in a terminal window of its own. Closing the window leaves the profile running. |
+| `M-x emacs-os-mcp-profile-peek` | Show its screen as plain text in a read-only buffer of yours, refreshed while shown. |
 | `M-x emacs-os-mcp-profile-stop` | Stop it. Its home was in memory only and is gone. |
 | `M-x emacs-os-mcp-profile-restart` | A clean one. Do this after anything that looked wrong. |
 | `M-x emacs-os-mcp-profile-status` | Which profiles are up. |
@@ -417,7 +418,14 @@ names the value:
 - a network that is this machine's own: a profile has no network, or a
   network namespace of its own.
 
-**How you see it.** As text, in a terminal window of its own. The
+**How you see it.** Usually not at all: a profile runs with no window,
+and you talk to its agent from your own Emacs. To look, there are two
+ways. `M-x emacs-os-mcp-profile-peek` shows its screen as plain text in
+a read-only buffer of yours: tmux's picture of the pane with no escape
+sequence, every control character and every mark that changes the
+direction of text taken out, no links, marked private so an agent
+driving your Emacs does not read it, refreshed only while it is shown.
+Or as text in a terminal window of its own. The
 sandboxed Emacs draws in a tmux that the launcher runs with
 `tools/profile-tmux.conf`: no clipboard, no escape sequences passed
 through, no keys of tmux's own, and a red line across the top that says

@@ -11,6 +11,7 @@
 #   emacs-os-mcp-profile start NAME --init-directory DIR [OPTION]...
 #   emacs-os-mcp-profile stop NAME
 #   emacs-os-mcp-profile show NAME       attach this terminal to its screen
+#   emacs-os-mcp-profile capture NAME    print its screen as plain text
 #   emacs-os-mcp-profile status [NAME]
 #
 # options of start:
@@ -75,7 +76,7 @@ LANDLOCK_NEEDED=9
 
 refuse() { printf 'emacs-os-mcp-profile: refused: %s\n' "$*" >&2; exit 3; }
 fail()   { printf 'emacs-os-mcp-profile: %s\n' "$*" >&2; exit 1; }
-usage()  { sed -n '10,40p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage()  { sed -n '10,41p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 [ $# -ge 1 ] || usage
 action=$1; shift
@@ -180,6 +181,17 @@ do_show() {
     [ -t 0 ] && [ -t 1 ] || fail "show needs a terminal"
     tm has-session -t "=$1" 2>/dev/null || fail "the profile \"$1\" is not up"
     exec tmux -S "$tmux_socket" attach-session -t "=$1"
+}
+
+# ------------------------------------------------------------- capture
+# Its screen as plain text: tmux's own picture of the pane, without -e,
+# so with no escape sequence at all, and with every control character
+# but tab and newline taken out.  The caller still treats it as text a
+# sandboxed program chose.
+do_capture() {
+    check_name "$1"
+    tm has-session -t "=$1" 2>/dev/null || fail "the profile \"$1\" is not up"
+    tm capture-pane -p -t "=$1:" | LC_ALL=C tr -d '\000-\010\013-\037\177'
 }
 
 # -------------------------------------------------------------- status
@@ -728,6 +740,7 @@ case $action in
     start)     [ $# -ge 1 ] || usage; do_start "$@" ;;
     stop)      [ $# -eq 1 ] || usage; do_stop "$1" ;;
     show)      [ $# -eq 1 ] || usage; do_show "$1" ;;
+    capture)   [ $# -eq 1 ] || usage; do_capture "$1" ;;
     status)    do_status "$@" ;;
     supervise) [ $# -ge 5 ] || usage; do_supervise "$@" ;;
     *) usage ;;
