@@ -98,24 +98,6 @@
 
 ;;; The private mark
 
-(defvar-local emacs-os-mcp-private nil
-  "Non-nil in a buffer whose text this server must not read out.
-A package sets it, with `setq-local', in a buffer that shows text an
-agent driving this Emacs should not take in: untrusted text from a
-sandboxed agent, say, or a draft awaiting the user's review.  In such
-a buffer the state tool shows no visible text, buffer_read refuses,
-and screenshot refuses while the buffer is in a window of the frame.
-
-This guards against reading by accident; it is not a boundary.  The
-eval, run_command and send_keys tools still reach every buffer.  And
-it covers a buffer's text only: the echo area, minibuffer prompts,
-frame titles and messages are reported whatever this says, so a
-package must keep such text out of those.
-
-A package can tell that the Emacs it runs in honors the mark with
-\=(default-boundp \='emacs-os-mcp-private).")
-(put 'emacs-os-mcp-private 'permanent-local t)
-
 (defun emacs-os-mcp--private-p (&optional buffer)
   "Return non-nil if BUFFER (default: the current one) carries the mark."
   (buffer-local-value 'emacs-os-mcp-private (or buffer (current-buffer))))
@@ -222,7 +204,10 @@ A package can tell that the Emacs it runs in honors the mark with
     (let ((mini (emacs-os-mcp--minibuffer-state candidates)))
       (push (or mini "No minibuffer prompt open.") lines))
     (when-let* ((msg (current-message)))
-      (push (format "Echo area: %S" (substring-no-properties msg)) lines))
+      (push (if (emacs-os-mcp-events-private-here-p)
+                "Echo area: (a private buffer is selected; not shown)"
+              (format "Echo area: %S" (substring-no-properties msg)))
+            lines))
     (let ((flags
            (delq nil
                  (list (when (> (recursion-depth) (minibuffer-depth))

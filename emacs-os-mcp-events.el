@@ -97,6 +97,26 @@
 
 ;;; Sources
 
+(defvar-local emacs-os-mcp-private nil
+  "Non-nil in a buffer whose text this server must not read out.
+A package sets it, with `setq-local', in a buffer that shows text an
+agent driving this Emacs should not take in: untrusted text from a
+sandboxed agent, say, or a draft awaiting the user's review.  In such
+a buffer the state tool shows no visible text, buffer_read refuses,
+and screenshot refuses while the buffer is in a window of the frame.
+
+This guards against reading by accident; it is not a boundary.  The
+eval, run_command and send_keys tools still reach every buffer.  And
+it covers a buffer's text only: the echo area, minibuffer prompts,
+frame titles and messages are reported whatever this says, so a
+package must keep such text out of those, except that a message made
+while it is current or selected, and the echo area while it is
+selected, are reported without their text.
+
+A package can tell that the Emacs it runs in honors the mark with
+\=(default-boundp \='emacs-os-mcp-private).")
+(put 'emacs-os-mcp-private 'permanent-local t)
+
 (defvar read-passwd-map)
 
 (defun emacs-os-mcp-events-secret-minibuffer-p (&optional buffer)
@@ -134,15 +154,32 @@
   (emacs-os-mcp-events-record
    'error (format "%s%s" (or context "") (error-message-string data))))
 
+(defun emacs-os-mcp-events-private-here-p ()
+  "Return non-nil if a message now could come from a private buffer.
+That is when the current buffer, or the buffer of the selected window
+\(or of the window the minibuffer was entered from), carries the mark
+`emacs-os-mcp-private': Emacs's own messages quote a buffer's text
+\(\"Copied text until ...\", a search's match), and the command the
+user is running there makes them."
+  (cl-some (lambda (buffer)
+             (and (buffer-live-p buffer)
+                  (buffer-local-value 'emacs-os-mcp-private buffer)))
+           (list (current-buffer)
+                 (window-buffer (or (minibuffer-selected-window)
+                                    (selected-window))))))
+
 (defun emacs-os-mcp-events--message (message)
-  "Record echo area MESSAGE; return nil so it is still displayed."
+  "Record echo area MESSAGE; return nil so it is still displayed.
+A message made in a private buffer is recorded without its text."
   (when (and (stringp message) (not (string-empty-p message))
              (not (equal message emacs-os-mcp-events--last-message)))
     (setq emacs-os-mcp-events--last-message message)
     (emacs-os-mcp-events-record
      (if (string-match-p "\\`Error \\|error in process\\|\\`\\(Wrong\\|Symbol’s\\|Invalid\\)" message)
          'error 'message)
-     message))
+     (if (emacs-os-mcp-events-private-here-p)
+         "(made in a private buffer; its text is not shown)"
+       message)))
   nil)
 
 (defun emacs-os-mcp-events--minibuffer-open ()
