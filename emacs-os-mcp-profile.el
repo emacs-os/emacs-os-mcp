@@ -68,6 +68,10 @@ NAME is 1-32 characters of A-Z a-z 0-9 _ . -.  PLIST may hold:
 :writable ((HOST . INSIDE)...)   the same for directories it may write.
 :overlay (INSIDE...)  read-only places that get a throwaway writable
                       layer, for a program that insists on writing.
+:frame terminal or graphical  draw on a terminal (the default), or in a
+                      graphical window of its own: an X server of its own
+                      (a rootful Xwayland) on your Wayland desktop, sharing
+                      no clipboard with it.  Linux on Wayland only.
 
 For example:
 
@@ -147,6 +151,8 @@ is looked for beside the file the source's link leads to.")
                (copy-sequence (plist-get plist :writable)))
        (mapcan (lambda (inside) (list "--overlay" inside))
                (copy-sequence (plist-get plist :overlay)))
+       (when-let* ((frame (plist-get plist :frame)))
+         (list "--frame" (format "%s" frame)))
        (when emacs-os-mcp-profile-mixed (list "--mixed"))))))
 
 (defun emacs-os-mcp-profile--run (&rest arguments)

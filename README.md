@@ -353,7 +353,28 @@ fonts and the time zone, read-only. This package, the init directory and
 the packages you named, read-only at their real places. Your data binds.
 An environment built from nothing: `HOME`, `PATH`, `LANG`, `TERM`,
 `XDG_RUNTIME_DIR`, `USER`, the profile's name and the socket's. No
-display, no D-Bus, no agent sockets.
+display of yours (a graphical profile gets an X server of its own,
+below), no D-Bus, no agent sockets.
+
+**Its frame** is a terminal (the default) or, with `:frame graphical`
+(the launcher's `--frame graphical`), a graphical window of its own.
+That window is an X server of the profile's own, a rootful Xwayland
+that the launcher starts outside the sandbox as one window on your
+Wayland desktop. It listens on one socket in the profile's directory
+(`x/X0`, mode 600) and nowhere else (no TCP, no socket in
+`/tmp/.X11-unix`, no abstract name); the sandbox sees it as display
+`:0`. Shared memory, GLX and the testing extensions (synthetic input)
+are off. It is a Wayland client like any other window, so it is offered
+nothing of your desktop's clipboard, and your own X programs are not
+on it. Checked on the author's machine (KDE Plasma): inside, the
+clipboard and the primary selection read empty while yours held text;
+what it put on its own clipboard did not reach yours; no other X
+display is reachable; screenshots of its frame work. When the Emacs
+ends, its X server is stopped, and closing the window ends the Emacs.
+A profile's init can tell with `display-graphic-p`. Linux on a Wayland
+desktop only, with Xwayland installed; refused on macOS, and on an X11
+desktop, where a window could not be kept from your others. Sharing
+the clipboard is not offered.
 
 **Its network** is `none` or `open`, never this machine's.
 
@@ -450,7 +471,8 @@ names the value:
 - a kernel that lets a program type into its own terminal, or whose
   Landlock is too old to keep other sandboxed agents off a socket that
   asks for no token (Linux);
-- on macOS, an open network and an overlay (above);
+- on macOS, an open network, an overlay and a graphical frame (above);
+  on Linux, a graphical frame without a Wayland desktop or Xwayland;
 - a network that is this machine's own: a profile has no network, or a
   network namespace of its own.
 
@@ -486,8 +508,11 @@ not in your network (Linux) or in a sandbox (macOS), and cannot read a
 file of the launcher's beside its socket; it
 is removed when the Emacs ends. Its keys are `version` (1), `profile`,
 `socket`, `pid` (the sandbox's top process, as your system numbers it),
-`started` (seconds since 1970), `network` and `frame`. Only `s/` is
-visible inside the sandbox.
+`started` (seconds since 1970), `network` and `frame` (`terminal` or
+`graphical`). Only `s/` is visible inside the sandbox, and for a
+graphical profile its X server's socket (`x/X0`, as
+`/tmp/.X11-unix/X0`); the X server's own log is `xwayland.log` beside
+the descriptor.
 
 **What a sandbox does not give you.** Read this before trusting one.
 

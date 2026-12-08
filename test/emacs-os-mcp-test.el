@@ -1155,7 +1155,7 @@ Return nil if it refused nothing."
           (should-not (eomcp-test--refusal "start" "mail" "--init-directory" init
                                            "--read-only" (expand-file-name "store" home) "~/Mail")))
         (refused "not a network" "browse" "--init-directory" init "--network" "host")
-        (refused "not an option" "mail" "--init-directory" init "--frame" "wayland")))))
+        (refused "is not a frame" "mail" "--init-directory" init "--frame" "wayland")))))
 
 (ert-deftest eomcp-launcher-on-macos-allows-only-what-is-named ()
   "On macOS the sandbox's rules deny all but what the profile names.
@@ -1218,17 +1218,54 @@ as bwrap does on Linux (an open network, an overlay) is refused."
         (refused "overlay is not offered on macOS" "--read-only" store "~/Mail"
                  "--overlay" "~/Mail")))))
 
+(ert-deftest eomcp-launcher-graphical-frame-gets-its-own-x-server-only ()
+  "A graphical profile reaches one X socket of its own, bound at X0."
+  (skip-unless (and (executable-find "bwrap") (executable-find "tmux")
+                    (executable-find "Xwayland") (getenv "WAYLAND_DISPLAY")))
+  (let ((wayland (expand-file-name (getenv "WAYLAND_DISPLAY") (getenv "XDG_RUNTIME_DIR"))))
+   (eomcp-test--with-launcher (home)
+    (let* ((init (expand-file-name ".emacs.d/profiles/mail" home))
+           (process-environment (cons (concat "WAYLAND_DISPLAY=" wayland)
+                                      process-environment))
+           (dir (expand-file-name "emacs-os-mcp-profiles/t/" (getenv "XDG_RUNTIME_DIR")))
+           (line (emacs-os-mcp-profile--run "start" "t" "--init-directory" init
+                                            "--frame" "graphical" "--dry-run"))
+           (plain (emacs-os-mcp-profile--run "start" "t" "--init-directory" init
+                                             "--dry-run")))
+      (should (string-search (format "--dir /tmp/.X11-unix --bind %sx/X0 /tmp/.X11-unix/X0" dir)
+                             line))
+      (should (string-search "--setenv DISPLAY :0 --setenv GDK_BACKEND x11" line))
+      (should-not (string-search " -nw " line))
+      ;; A terminal profile has neither.
+      (should (string-search " -nw " plain))
+      (should-not (string-search "X11" plain))
+      (should-not (string-search "DISPLAY" plain))
+      (should (string-match-p "is not a frame"
+                              (eomcp-test--refusal "start" "t" "--init-directory" init
+                                                   "--frame" "window")))))))
+
+(ert-deftest eomcp-launcher-graphical-frame-is-refused-on-macos ()
+  "macOS offers no graphical frame; the refusal says why."
+  (eomcp-test--with-launcher (home)
+    (let ((process-environment (cons "EMACS_OS_MCP_PROFILE_PLATFORM=Darwin"
+                                     process-environment)))
+      (should (string-match-p "graphical frame is not offered on macOS"
+                              (eomcp-test--refusal
+                               "start" "t" "--init-directory"
+                               (expand-file-name ".emacs.d/profiles/mail" home)
+                               "--frame" "graphical"))))))
+
 (ert-deftest eomcp-launcher-setting-becomes-the-arguments ()
   "An entry of `emacs-os-mcp-profiles' reaches the launcher whole."
   (let ((emacs-os-mcp-profiles
          '(("mail" :init-directory "/i/" :packages ("/p1" "/p2") :network none
             :read-only (("/store" . "~/Mail/")) :writable (("/out" . "~/outbox/"))
-            :overlay ("~/Mail/")))))
+            :overlay ("~/Mail/") :frame graphical))))
     (should (equal (emacs-os-mcp-profile--arguments "mail")
                    '("start" "mail" "--init-directory" "/i/" "--package" "/p1"
                      "--package" "/p2" "--network" "none"
                      "--read-only" "/store" "~/Mail/" "--writable" "/out" "~/outbox/"
-                     "--overlay" "~/Mail/")))
+                     "--overlay" "~/Mail/" "--frame" "graphical")))
     (should (equal (last (let ((emacs-os-mcp-profile-mixed t))
                            (emacs-os-mcp-profile--arguments "mail")))
                    '("--mixed")))
