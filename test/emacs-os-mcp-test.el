@@ -633,6 +633,56 @@ mention them."
         (emacs-os-mcp-mode -1))
       (should-not (file-attributes file)))))
 
+(defun eomcp-test--mail-count (folder)
+  "Say how many messages there are in FOLDER.
+
+MCP Parameters:
+  folder - the folder to count"
+  (ignore folder)
+  "3")
+
+(ert-deftest eomcp-solo-serves-the-tools-its-init-adds ()
+  "Tools a profile's init adds through the hook are served, every start.
+They survive the start that clears the registry, sit beside the
+package's own, and a solo Emacs still gives them no `emacs' argument."
+  (eomcp-test--with-socket (file)
+    (let ((emacs-os-mcp-socket file)
+          (emacs-os-mcp-register-tools-hook
+           (list (lambda () (error "A broken tool"))
+                 (lambda ()
+                   (emacs-os-mcp-protocol-register-tool
+                    #'eomcp-test--mail-count :id "mail_count"
+                    :description "Count the messages in a folder."))))
+          (warned nil))
+      (unwind-protect
+          (dotimes (_ 2)
+            (cl-letf (((symbol-function 'display-warning)
+                       (lambda (&rest args) (push args warned))))
+              (emacs-os-mcp-mode 1))
+            ;; A tool that fails is left out, with a warning; the rest serve.
+            (should (string-search "A broken tool" (format "%S" (pop warned))))
+            (let* ((tools (alist-get 'tools (alist-get 'result
+                                                       (cdr (eomcp-test--post file nil "tools/list")))))
+                   (mail (seq-find (lambda (tool) (equal (alist-get 'name tool) "mail_count"))
+                                   tools)))
+              (should mail)
+              (should (seq-find (lambda (tool) (equal (alist-get 'name tool) "state")) tools))
+              (should (equal (mapcar #'car (alist-get 'properties (alist-get 'inputSchema mail)))
+                             '(folder)))
+              (let ((answer nil))
+                (emacs-os-mcp-http-post
+                 file nil
+                 (emacs-os-mcp-protocol--encode
+                  '((jsonrpc . "2.0") (id . 2) (method . "tools/call")
+                    (params . ((name . "mail_count") (arguments . ((folder . "INBOX")))))))
+                 (lambda (status body) (setq answer (list status body))) 10)
+                (eomcp-test--wait-until (lambda () answer))
+                (should (eql (car answer) 200))
+                (should (equal (eomcp-test--texts (emacs-os-mcp-protocol-parse (cadr answer)))
+                               "3"))))
+            (emacs-os-mcp-mode -1))
+        (emacs-os-mcp-mode -1)))))
+
 (ert-deftest eomcp-solo-says-its-own-purpose-not-the-users-emacs ()
   "A solo Emacs opens with its profile's text and keeps the tools' guide."
   (eomcp-test--with-socket (file)

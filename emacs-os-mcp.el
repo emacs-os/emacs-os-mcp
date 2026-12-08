@@ -189,6 +189,16 @@ A solo Emacs leaves it out.")
 "
   "How a solo Emacs's instructions begin when its profile says nothing.")
 
+(defvar emacs-os-mcp-register-tools-hook nil
+  "Functions that add tools of their own, run each time the server starts.
+They run after this package's tools are registered (a start clears
+the registry first, so a tool added before it would be lost) and add
+theirs with `emacs-os-mcp-protocol-register-tool'.  A profile's init
+uses this to give its agent tools for its work (a mail profile's
+\"list messages\" and \"read one message\"), so the agent does not
+have to rebuild them from `eval'.  Tool names must not be
+\"emacs_list\", and should say whose they are (\"mail_list\").")
+
 (defcustom emacs-os-mcp-profile-instructions nil
   "What a solo Emacs tells its agent about itself, or nil.
 A string: what this Emacs is for and how its work is done there (which
@@ -305,6 +315,18 @@ With `emacs-os-mcp-socket' set, serve solo on that unix socket."
   (let ((solo (and emacs-os-mcp-socket (expand-file-name emacs-os-mcp-socket))))
     (emacs-os-mcp-protocol-clear-tools)
     (emacs-os-mcp-tools-register)
+    ;; A tool that fails to register is left out with a warning; it does
+    ;; not keep the server from starting.
+    (run-hook-wrapped 'emacs-os-mcp-register-tools-hook
+                      (lambda (function)
+                        (condition-case err
+                            (funcall function)
+                          (error
+                           (display-warning
+                            'emacs-os-mcp
+                            (format "Tools of %S were not added: %s"
+                                    function (error-message-string err)))))
+                        nil))
     (unless solo (emacs-os-mcp-registry-register))
     (let ((lisp (and (featurep 'emacs-os-mcp-slime) (emacs-os-mcp-slime-register))))
       (setq emacs-os-mcp-protocol-server-info

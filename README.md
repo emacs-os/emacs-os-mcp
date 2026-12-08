@@ -286,6 +286,30 @@ directory is read-only inside, so an init that lets Emacs write
 anything (history, a package's state) points `user-emacs-directory` at
 a directory in the sandbox's home from its `early-init.el`.
 
+An init can also give its agent tools for its work, so that the agent
+does not rebuild them from `eval` (a mail profile's "list messages" and
+"read one message"): a function on `emacs-os-mcp-register-tools-hook`
+runs each time the server starts, after this package's tools, and adds
+its own with `emacs-os-mcp-protocol-register-tool` (parameters
+documented under `MCP Parameters:`, as for the tools here). A function
+that fails is left out with a warning; the server still starts.
+
+```elisp
+(defun my-mail-list (folder)
+  "List the messages in FOLDER, newest first.
+
+MCP Parameters:
+  folder - a folder of the store, such as \"INBOX\""
+  ...)
+
+(add-hook 'emacs-os-mcp-register-tools-hook
+          (lambda ()
+            (emacs-os-mcp-protocol-register-tool
+             #'my-mail-list :id "mail_list"
+             :description "List a folder's messages: id, date, sender, subject, flags."
+             :annotations '((readOnlyHint . t)))))
+```
+
 **What is inside.** An empty home in memory, at your home's own path. A
 private runtime directory holding only the socket's directory. `/usr`,
 fonts and the time zone, read-only. This package, the init directory and
